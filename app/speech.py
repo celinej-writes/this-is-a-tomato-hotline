@@ -202,7 +202,10 @@ async def gemini_transcribe(settings: Settings, wav: bytes, language: str) -> st
         try:
             async with httpx.AsyncClient(timeout=30) as client:
                 response = await client.post(
-                    url, params={"key": settings.gemini_api_key}, json=payload
+                    url,
+                    # Header, not ?key=…: query strings land in access logs.
+                    headers={"x-goog-api-key": settings.gemini_api_key},
+                    json=payload,
                 )
         except httpx.HTTPError as exc:
             logger.warning("stt request failed (%s)", exc)

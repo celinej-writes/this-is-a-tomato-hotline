@@ -87,8 +87,10 @@ class _FakeClient:
     async def __aexit__(self, *exc):
         return False
 
-    async def post(self, url, params=None, json=None, **kwargs):
-        self.factory.calls.append({"url": url, "params": params, "json": json})
+    async def post(self, url, params=None, json=None, headers=None, **kwargs):
+        self.factory.calls.append(
+            {"url": url, "params": params, "json": json, "headers": headers or {}}
+        )
         item = self.factory.responses.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -146,7 +148,9 @@ def test_transcribe_sends_the_utterance_as_8k_inline_wav(monkeypatch) -> None:
     call = gemini.calls[0]
     assert call["url"].endswith(":generateContent")
     assert "gemini-3.1-flash-lite" in call["url"]
-    assert call["params"] == {"key": "test-key"}
+    assert call["params"] is None
+    # The key travels in a header; a query string would land in access logs.
+    assert call["headers"] == {"x-goog-api-key": "test-key"}
     part = call["json"]["contents"][0]["parts"][1]
     wav = base64.b64decode(part["inline_data"]["data"])
     assert part["inline_data"]["mime_type"] == "audio/wav"

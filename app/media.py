@@ -183,7 +183,12 @@ class MediaStreamSession:
         if not text:
             return
         self.transcripts.append({"role": "user", "text": text})
-        result = await self.engine.respond(text)
+        try:
+            result = await self.engine.respond(text)
+        except Exception:
+            # A provider hiccup must not end the call silently.
+            logger.exception("reply failed for %r", text[:120])
+            return
         if result.text:
             self.transcripts.append({"role": "character", "text": result.text})
             await self.speak(result.text)

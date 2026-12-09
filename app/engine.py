@@ -197,7 +197,12 @@ class ConversationEngine:
                     "role": "assistant",
                     "text": reply.text,
                     "tool_calls": [
-                        {"id": call.id, "name": call.name, "args": call.args}
+                        {
+                            "id": call.id,
+                            "name": call.name,
+                            "args": call.args,
+                            "signature": call.signature,
+                        }
                         for call in reply.tool_calls
                     ],
                 }

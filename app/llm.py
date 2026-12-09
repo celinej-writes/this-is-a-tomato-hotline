@@ -33,6 +33,9 @@ class ToolCall:
     name: str
     args: dict[str, Any]
     id: str = ""
+    # Gemini 3 requires the model's thought signature to be echoed back with
+    # the function call in the next turn; other providers leave it empty.
+    signature: str = ""
 
 
 @dataclass
@@ -161,9 +164,12 @@ def _gemini_contents(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if item.get("text"):
                 parts.append({"text": item["text"]})
             for call in item.get("tool_calls", []):
-                parts.append(
-                    {"functionCall": {"name": call["name"], "args": call.get("args", {})}}
-                )
+                part: dict[str, Any] = {
+                    "functionCall": {"name": call["name"], "args": call.get("args", {})}
+                }
+                if call.get("signature"):
+                    part["thoughtSignature"] = call["signature"]
+                parts.append(part)
             contents.append({"role": "model", "parts": parts or [{"text": ""}]})
         elif role == "tool":
             contents.append(
@@ -204,7 +210,8 @@ class GeminiLLM:
         async with httpx.AsyncClient(timeout=20) as client:
             response = await client.post(
                 url,
-                params={"key": self._settings.gemini_api_key},
+                # Header, not ?key=…: query strings land in access logs.
+                headers={"x-goog-api-key": self._settings.gemini_api_key},
                 json=payload,
             )
             response.raise_for_status()
@@ -222,7 +229,13 @@ class GeminiLLM:
             if "functionCall" in part:
                 call = part["functionCall"]
                 calls.append(
-                    ToolCall(name=call.get("name", ""), args=call.get("args", {}) or {})
+                    ToolCall(
+                        name=call.get("name", ""),
+                        args=call.get("args", {}) or {},
+                        signature=part.get("thoughtSignature")
+                        or part.get("thought_signature")
+                        or "",
+                    )
                 )
         return LLMReply(text="".join(text_chunks).strip(), tool_calls=calls)
 
