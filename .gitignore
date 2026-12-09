@@ -7,5 +7,6 @@ data/
 .pytest_cache/
 
 # Internal notes that identify the Twilio account — keep local, never publish.
+PLAN.md
 docs/evidence/
 docs/twilio-console-notes.md

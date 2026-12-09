@@ -84,7 +84,7 @@ stub — which is what the tests and the offline simulator use.
 
 > **Trial accounts:** Conversation Relay is not included in a trial allowance, so
 > `VOICE_MODE=relay` needs an upgraded account. A trial also expires 30 days
-> after signup — see `PLAN.md` §9 for what that means for the judging window.
+> after signup, so restart it before a judging window if the link must stay live.
 
 ## Environment
 
