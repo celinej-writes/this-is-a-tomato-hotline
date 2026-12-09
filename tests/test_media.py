@@ -388,12 +388,14 @@ def test_utterance_during_a_turn_is_answered_next(tmp_path) -> None:
             self.started = asyncio.Event()
             self.calls = 0
 
-        async def transcribe(self, ulaw: bytes, language: str) -> str:
+        async def transcribe(
+            self, ulaw: bytes, language: str, hint: str = ""
+        ) -> str:
             self.calls += 1
             if self.calls == 1:
                 self.started.set()
                 await self.gate.wait()
-            return await super().transcribe(ulaw, language)
+            return await super().transcribe(ulaw, language, hint)
 
     speech = SlowSpeech()
     session, sent, _, store = make_session(tmp_path, speech=speech)
@@ -423,7 +425,9 @@ def test_close_ends_the_call_even_with_a_turn_in_flight(tmp_path) -> None:
             self.gate = asyncio.Event()
             self.started = asyncio.Event()
 
-        async def transcribe(self, ulaw: bytes, language: str) -> str:
+        async def transcribe(
+            self, ulaw: bytes, language: str, hint: str = ""
+        ) -> str:
             self.started.set()
             await self.gate.wait()
             return ""

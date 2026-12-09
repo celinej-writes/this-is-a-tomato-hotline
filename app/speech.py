@@ -68,14 +68,83 @@ _HANGUL = re.compile(r"[\uac00-\ud7a3]")
 _MARKUP = re.compile(r"[*_#`>~\[\]{}<>|\\]")
 
 # Transcription is a pure formatting job: one line, no commentary, no answer.
+# The model used to translate short English turns into Korean ("what are you
+# doing?" came back as "뭐 하고 있어요?", "yeah" as "야"), and the character then
+# answered in Korean because that is what she was shown. The instructions name
+# that failure explicitly, and the language of the call is passed in as a hint.
 _FREE_STT_PROMPT = (
-    "Transcribe the speech in this telephone recording exactly as spoken. "
-    "The caller may speak English or Korean. Write normal spelling and "
-    "punctuation in the language that was spoken. Do not translate, summarise, "
-    "answer, or comment. Return only the words, with no quotes or labels. "
-    "If the recording holds only noise, silence, or unintelligible sound, "
-    "return nothing at all."
+    "You transcribe an 8 kHz telephone recording. Write exactly the words the "
+    "caller says, in the language and the script they actually spoke, and "
+    "nothing else.\n"
+    "- English is written in English letters, word for word. Never translate "
+    "English into Korean, and never write Korean characters for an English "
+    "sound: someone saying \"what are you doing?\" is written \"what are you "
+    "doing?\", and someone saying \"yeah\" is written \"yeah\", never \"야\".\n"
+    "- Korean is written in Korean, as spoken. Never translate Korean into "
+    "English.\n"
+    "- Do not answer, summarise, explain or comment, and add no labels, "
+    "quotation marks or speaker names.\n"
+    "- If the recording holds only silence, noise, a cough or unintelligible "
+    "sound, return nothing at all."
 )
+
+# The language this call has been running in, so a short word is not guessed
+# from nothing. Never forces the language; it only settles an ambiguous one.
+_STT_HINT_LINES = {
+    "en": (
+        "- On this call the caller has been speaking English. Keep English "
+        "unless the audio is clearly Korean."
+    ),
+    "ko": (
+        "- On this call the caller has been speaking Korean. Keep Korean "
+        "unless the audio is clearly English."
+    ),
+}
+
+# A second listen, used only when a transcript came back in the wrong script.
+_STT_RELISTEN_LINES = {
+    "en": (
+        "Listen again. This utterance is English: write the English words you "
+        "hear, in English letters only — no Korean words and no Korean "
+        "characters."
+    ),
+    "ko": (
+        "Listen again. This utterance is Korean: write the Korean words you "
+        "hear, in Korean only — no English translation."
+    ),
+}
+
+# Only a word or two can be a mislabelled short utterance ("야." for "yeah",
+# "뭐 하고 있어요?" for "what are you doing?"). A longer transcript is a sentence
+# in its own right, and a second listen forced into the other language could
+# replace a genuine Korean sentence with romanised noise, so it stands.
+_SHORT_TRANSCRIPT_CHARS = 16
+_LATIN = re.compile(r"[A-Za-z]")
+
+
+def script_of(text: str) -> str:
+    """Which script a transcript is written in: ``en``, ``ko``, or ``""``.
+
+    Mixed or unlettered text (numbers, "...") answers ``""`` — it says nothing
+    about the language, so it is never used to judge one.
+    """
+    value = text or ""
+    korean = bool(_HANGUL.search(value))
+    latin = bool(_LATIN.search(value))
+    if korean and not latin:
+        return "ko"
+    if latin and not korean:
+        return "en"
+    return ""
+
+
+def _stt_prompt(hint: str = "", relisten: str = "") -> str:
+    lines = [_FREE_STT_PROMPT]
+    if relisten in _STT_RELISTEN_LINES:
+        lines.append(_STT_RELISTEN_LINES[relisten])
+    elif hint in _STT_HINT_LINES:
+        lines.append(_STT_HINT_LINES[hint])
+    return "\n".join(lines)
 
 
 def _clean_for_tts(text: str) -> str:
@@ -169,7 +238,13 @@ def _tidy_transcript(text: str) -> str:
     return value
 
 
-async def gemini_transcribe(settings: Settings, wav: bytes, language: str) -> str:
+async def gemini_transcribe(
+    settings: Settings,
+    wav: bytes,
+    language: str,
+    hint: str = "",
+    relisten: str = "",
+) -> str:
     """Speech-to-text through Gemini's inline-audio input (free tier)."""
     if not wav or not settings.gemini_api_key:
         return ""
@@ -183,7 +258,7 @@ async def gemini_transcribe(settings: Settings, wav: bytes, language: str) -> st
             {
                 "role": "user",
                 "parts": [
-                    {"text": _FREE_STT_PROMPT},
+                    {"text": _stt_prompt(hint, relisten)},
                     {
                         "inline_data": {
                             "mime_type": "audio/wav",
@@ -233,7 +308,7 @@ def short_language(language: str | None, default: str = "en") -> str:
 class SpeechPipeline(Protocol):
     name: str
 
-    async def transcribe(self, ulaw: bytes, language: str) -> str: ...
+    async def transcribe(self, ulaw: bytes, language: str, hint: str = "") -> str: ...
 
     async def synthesize(self, text: str, language: str) -> list[bytes]: ...
 
@@ -252,7 +327,7 @@ class StubSpeech:
         self.transcribed: list[str] = []
         self.spoken: list[str] = []
 
-    async def transcribe(self, ulaw: bytes, language: str) -> str:
+    async def transcribe(self, ulaw: bytes, language: str, hint: str = "") -> str:
         if not ulaw:
             return ""
         text = self.script.pop(0) if self.script else ""
@@ -284,15 +359,45 @@ class FreeSpeech:
         self.last_tts_engine = ""
 
     # -- in --------------------------------------------------------------
-    async def transcribe(self, ulaw: bytes, language: str) -> str:
+    async def transcribe(self, ulaw: bytes, language: str, hint: str = "") -> str:
         if not ulaw:
             return ""
         wav = ulaw_to_wav(ulaw, rate=SAMPLE_RATE)
         try:
-            return await gemini_transcribe(self._settings, wav, language)
+            text = await gemini_transcribe(self._settings, wav, language, hint=hint)
         except Exception:
             logger.exception("free transcription failed")
             return ""
+        return await self._confirm_language(wav, language, text, hint)
+
+    async def _confirm_language(
+        self, wav: bytes, language: str, text: str, hint: str
+    ) -> str:
+        """Listen once more when a short transcript is in the other script.
+
+        A caller who has been speaking English and says one word can come back
+        as Korean ("yeah" → "야"). The second listen is asked for in the
+        language the call has been running in, and replaces the transcript only
+        when it actually returns that language; otherwise the first one stands.
+        """
+        expected = hint if hint in {"en", "ko"} else ""
+        if not text or not expected:
+            return text
+        heard = script_of(text)
+        if not heard or heard == expected or len(text) > _SHORT_TRANSCRIPT_CHARS:
+            return text
+        try:
+            retry = await gemini_transcribe(
+                self._settings, wav, language, relisten=expected
+            )
+        except Exception:
+            logger.exception("relisten failed")
+            return text
+        if retry and script_of(retry) == expected:
+            logger.info("heard %r, relistened as %r", text[:60], retry[:60])
+            return retry
+        logger.info("heard %r in the other language; kept it", text[:60])
+        return text
 
     # -- out -------------------------------------------------------------
     def voice_for(self, text: str, language: str) -> str:
@@ -356,7 +461,7 @@ class OpenAISpeech:
     def _auth(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._settings.openai_api_key}"}
 
-    async def transcribe(self, ulaw: bytes, language: str) -> str:
+    async def transcribe(self, ulaw: bytes, language: str, hint: str = "") -> str:
         if not ulaw:
             return ""
         wav = ulaw_to_wav(ulaw, rate=SAMPLE_RATE)
@@ -364,7 +469,7 @@ class OpenAISpeech:
         data = {
             "model": self._settings.stt_model,
             "response_format": "json",
-            "language": short_language(language),
+            "language": hint if hint in {"en", "ko"} else short_language(language),
         }
         files = {"file": ("utterance.wav", wav, "audio/wav")}
         async with httpx.AsyncClient(timeout=30) as client:

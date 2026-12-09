@@ -23,6 +23,7 @@ from .reading import (
     direction_from_speech,
     normalize_direction,
 )
+from .speech import script_of
 from .store import Reader, Store
 from .tools import SmsSender, ToolContext, run_tool
 
@@ -36,6 +37,20 @@ _POSITION_CUE = re.compile(
     r"|까지 읽|읽고 있|읽었|장이야|장이에요|장입니다)",
     re.I,
 )
+
+
+# If the model answers in the other language anyway, it is asked once more in
+# the caller's language before that answer is spoken.
+_LANGUAGE_NUDGES = {
+    "en": (
+        "THIS REPLY ONLY: the caller spoke English, so write the reply in English "
+        "and use no Korean words or characters."
+    ),
+    "ko": (
+        "THIS REPLY ONLY: the caller spoke Korean, so write the reply in Korean "
+        "and do not answer in English."
+    ),
+}
 
 
 @dataclass
@@ -156,7 +171,7 @@ class ConversationEngine:
         self.history.append({"role": "user", "text": text})
         self.hear_position(text)
 
-        reply = await self._run_with_tools()
+        reply = await self._reply_in_the_callers_language(text)
         result = TurnResult(text=reply.text)
 
         guard_text, fact, reason = self.persona.guard(reply.text, self.position)
@@ -174,8 +189,34 @@ class ConversationEngine:
         self.turns += 1
         return result
 
-    async def _run_with_tools(self) -> LLMReply:
+    async def _reply_in_the_callers_language(self, caller_text: str) -> LLMReply:
+        """One reply, in the language the caller just used.
+
+        The prompt says so, but a bilingual character can slip. Anything spoken
+        back to someone who just spoke English has to be English, so a reply in
+        the wrong script is asked for once more; if that also misses, the first
+        answer stands rather than leaving the caller in silence.
+        """
+        reply = await self._run_with_tools()
+        wanted = script_of(caller_text)
+        heard = script_of(reply.text)
+        if not wanted or heard in {"", wanted}:
+            return reply
+        logger.info(
+            "reply came back in %s for a %s turn; asking once more in %s",
+            heard,
+            wanted,
+            wanted,
+        )
+        retried = await self._run_with_tools(extra=_LANGUAGE_NUDGES[wanted])
+        if retried.text and script_of(retried.text) in {"", wanted}:
+            return retried
+        return reply
+
+    async def _run_with_tools(self, extra: str = "") -> LLMReply:
         system = self.system_prompt()
+        if extra:
+            system = f"{system}\n\n{extra}"
         utterance = next(
             (m.get("text", "") for m in reversed(self.history) if m.get("role") == "user"),
             "",
@@ -216,4 +257,6 @@ class ConversationEngine:
             # The model may have just moved the reader; keep the prompt current.
             self.refresh()
             system = self.system_prompt()
+            if extra:
+                system = f"{system}\n\n{extra}"
         return reply

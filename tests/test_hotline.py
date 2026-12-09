@@ -18,9 +18,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.config import Settings  # noqa: E402
 from app.engine import ConversationEngine  # noqa: E402
-from app.llm import StubLLM  # noqa: E402
+from app.llm import LLMReply, StubLLM  # noqa: E402
 from app.main import twilio_signature, valid_signature  # noqa: E402
-from app.persona import Persona, apply_spoiler_guard, load_persona  # noqa: E402
+from app.persona import (  # noqa: E402
+    Persona,
+    apply_spoiler_guard,
+    build_system_prompt,
+    load_persona,
+)
 from app.reading import (  # noqa: E402
     BACKWARD,
     FORWARD,
@@ -464,3 +469,85 @@ def test_tool_schemas_are_well_formed() -> None:
         "forward",
         "backward",
     ]
+
+
+# ---------------------------------------------------------------------------
+# The language of the caller
+#
+# She is a bilingual Korean character, and a live call caught her answering in
+# Korean to a caller speaking English. The rule is in the prompt, and a reply
+# that ignores it is asked for once more before it is spoken.
+# ---------------------------------------------------------------------------
+def test_the_system_prompt_holds_the_language_rule(persona: Persona, store: Store) -> None:
+    reader = store.get_or_create_reader("+15550170")
+    prompt = build_system_prompt(persona, reader, [], [], max_words=35)
+    assert "LANGUAGE: the language of the caller's latest message" in prompt
+    assert "answer only in English" in prompt
+    assert "single word like \"yeah\"" in prompt
+
+
+def test_an_english_turn_is_never_answered_in_korean(persona: Persona, store: Store) -> None:
+    class BilingualLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.systems: list[str] = []
+
+        async def reply(self, system, history):
+            self.systems.append(system)
+            self.calls += 1
+            if self.calls == 1:
+                return LLMReply(text="지금 짐 싸고 있어요. 왜요?")
+            return LLMReply(text="I'm just packing a bag. What about you?")
+
+    llm = BilingualLLM()
+    engine = ConversationEngine(
+        store=store, persona=persona, llm=llm, settings=Settings(), phone="+15550171"
+    )
+
+    result = asyncio.run(engine.respond("What are you doing?"))
+
+    assert llm.calls == 2
+    assert result.text == "I'm just packing a bag. What about you?"
+    assert "the caller spoke English" in llm.systems[1]
+
+
+def test_a_korean_turn_is_answered_in_korean(persona: Persona, store: Store) -> None:
+    class BilingualLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def reply(self, system, history):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMReply(text="Fine. What's on your mind?")
+            return LLMReply(text="지금 짐 싸고 있어요. 왜요?")
+
+    llm = BilingualLLM()
+    engine = ConversationEngine(
+        store=store, persona=persona, llm=llm, settings=Settings(), phone="+15550172"
+    )
+
+    result = asyncio.run(engine.respond("뭐 하고 있어요?"))
+
+    assert llm.calls == 2
+    assert result.text == "지금 짐 싸고 있어요. 왜요?"
+
+
+def test_a_reply_that_stays_wrong_is_still_spoken(persona: Persona, store: Store) -> None:
+    class StubbornLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def reply(self, system, history):
+            self.calls += 1
+            return LLMReply(text="지금 짐 싸고 있어요.")
+
+    llm = StubbornLLM()
+    engine = ConversationEngine(
+        store=store, persona=persona, llm=llm, settings=Settings(), phone="+15550173"
+    )
+
+    result = asyncio.run(engine.respond("What are you doing?"))
+
+    assert llm.calls == 2  # one retry, then the caller is not left in silence
+    assert result.text == "지금 짐 싸고 있어요."

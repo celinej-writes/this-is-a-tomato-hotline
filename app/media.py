@@ -43,7 +43,7 @@ from .audio import FRAME_BYTES, FRAME_MS, ulaw_rms, ulaw_to_pcm16
 from .config import Settings
 from .engine import ConversationEngine
 from .reading import normalize_direction
-from .speech import SpeechPipeline
+from .speech import SpeechPipeline, script_of
 
 logger = logging.getLogger("hotline.media")
 
@@ -125,6 +125,9 @@ class MediaStreamSession:
         self.barge_ins = 0
         self.barge_ins_ignored = 0
         self.transcripts: list[dict[str, str]] = []
+        # Script of the last thing understood ("en" / "ko" / ""): it decides
+        # how a short, ambiguous next word is read, and what she answers in.
+        self.heard_language = ""
 
         self._buffer = bytearray()
         self._speech_ms = 0
@@ -313,7 +316,9 @@ class MediaStreamSession:
         self._publish(status="thinking")
         language = self.engine.persona.transcription_language
         try:
-            text = await self.speech.transcribe(audio, language)
+            text = await self.speech.transcribe(
+                audio, language, hint=self.heard_language
+            )
         except Exception:
             logger.exception("transcription failed")
             text = ""
@@ -321,7 +326,10 @@ class MediaStreamSession:
             logger.info("heard nothing in that utterance")
             self._publish(status="listening")
             return
-        logger.info("heard %r", text[:200])
+        heard_language = script_of(text)
+        logger.info("heard %r (%s)", text[:200], heard_language or "script?")
+        if heard_language:
+            self.heard_language = heard_language
         self.transcripts.append({"role": "user", "text": text})
         self._publish(status="thinking", heard=text)
         try:
@@ -347,6 +355,8 @@ class MediaStreamSession:
     async def handle_text(self, text: str) -> str:
         """A typed turn. Used by tests and by the page's text fallback."""
         self.transcripts.append({"role": "user", "text": text})
+        if script_of(text):
+            self.heard_language = script_of(text)
         self._publish(status="thinking", heard=text)
         result = await self.engine.respond(text)
         if result.text:

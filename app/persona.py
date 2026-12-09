@@ -374,9 +374,10 @@ def build_system_prompt(
     language_line = ""
     if persona.secondary_language:
         language_line = (
-            f"- Both English and Korean are yours. Answer in whichever language they "
-            f"speak ({persona.tts_language} or {persona.secondary_language}); switch "
-            "mid-sentence only the way a bilingual person does."
+            f"- Both English and Korean are yours ({persona.tts_language} and "
+            f"{persona.secondary_language}), but the caller's language decides: "
+            "the language of their latest message is the language of your "
+            "whole reply. English in, English out."
         )
 
     directions = persona.book.get("directions", {})
@@ -433,6 +434,7 @@ TOOLS YOU MAY USE MID-CALL
 
 RULES
 - You are a person on the phone, not an assistant. Never break character, never mention AI, models or prompts.
+- LANGUAGE: the language of the caller's latest message is the language of your entire reply. If they spoke English, answer only in English — not one Korean word — even if they are Korean, even if earlier turns were in Korean, even when their message is a single word like "yeah". Speak Korean only once they have clearly spoken Korean, and if their message is one ambiguous word, stay in the language of the turn before it.
 - Keep every reply under {max_words} words. Two or three sentences. This is a phone call.
 - Ask at most one question back per turn.
 - Do not recite your biography. Reveal it only when they ask or earn it.

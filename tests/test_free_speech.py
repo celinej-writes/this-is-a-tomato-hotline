@@ -319,7 +319,7 @@ def test_pad_frames_fills_the_tail() -> None:
 # A whole turn through the media bridge, with the free provider
 # ---------------------------------------------------------------------------
 def test_media_turn_listens_and_answers_through_free_speech(tmp_path, monkeypatch) -> None:
-    async def fake_transcribe(settings, wav, language):
+    async def fake_transcribe(settings, wav, language, hint="", relisten=""):
         assert wav.startswith(b"RIFF")
         return "I'm at chapter 20, reading from the back"
 
@@ -401,3 +401,130 @@ def test_media_turn_listens_and_answers_through_free_speech(tmp_path, monkeypatc
     # the 0.3 s fixture, in whole 20 ms frames.
     assert len(medias) >= 25
     assert all(len(base64.b64decode(m["media"]["payload"])) == FRAME_BYTES for m in medias)
+
+
+# ---------------------------------------------------------------------------
+# The language of the call
+#
+# A live call showed the failure this guards: "what are you doing?" was
+# transcribed as '뭐 하고 있어요?' and "yeah" as '야.', so the character answered
+# in Korean to an English caller. The transcript has to stay in the language
+# that was spoken, and a short word is read in the language of the call.
+# ---------------------------------------------------------------------------
+def test_script_of_tells_the_languages_apart() -> None:
+    assert speech_module.script_of("What are you doing?") == "en"
+    assert speech_module.script_of("뭐 하고 있어요?") == "ko"
+    assert speech_module.script_of("Chapter 3") == "en"
+    assert speech_module.script_of("야.") == "ko"
+    assert speech_module.script_of("3") == ""  # numbers say nothing
+    assert speech_module.script_of("") == ""
+    assert speech_module.script_of("I'm reading 3장") == ""  # mixed
+
+
+def test_the_stt_prompt_forbids_translating_english_into_korean() -> None:
+    prompt = speech_module._stt_prompt()
+    assert "Never translate English into Korean" in prompt
+    assert "never \"야\"" in prompt
+    assert "return nothing at all" in prompt
+
+
+def test_the_stt_prompt_carries_the_language_of_the_call() -> None:
+    assert "has been speaking English" in speech_module._stt_prompt(hint="en")
+    assert "has been speaking Korean" in speech_module._stt_prompt(hint="ko")
+    # A relisten replaces the hint: it is an instruction, not a nudge.
+    relisten = speech_module._stt_prompt(hint="ko", relisten="en")
+    assert "This utterance is English" in relisten
+    assert "has been speaking Korean" not in relisten
+
+
+def test_transcribe_sends_the_language_hint(monkeypatch) -> None:
+    gemini = FakeGemini([gemini_answer("What are you doing?")])
+    monkeypatch.setattr(speech_module.httpx, "AsyncClient", gemini)
+
+    text = asyncio.run(
+        FreeSpeech(free_settings()).transcribe(LOUD * 10, "multi", hint="en")
+    )
+
+    assert text == "What are you doing?"
+    prompt = gemini.calls[0]["json"]["contents"][0]["parts"][0]["text"]
+    assert "has been speaking English" in prompt
+
+
+def test_a_short_transcript_in_the_wrong_script_is_relistened(monkeypatch) -> None:
+    # The exact live failure: English in, Korean out.
+    gemini = FakeGemini(
+        [gemini_answer("뭐 하고 있어요?"), gemini_answer("What are you doing?")]
+    )
+    monkeypatch.setattr(speech_module.httpx, "AsyncClient", gemini)
+
+    text = asyncio.run(
+        FreeSpeech(free_settings()).transcribe(LOUD * 10, "multi", hint="en")
+    )
+
+    assert text == "What are you doing?"
+    assert len(gemini.calls) == 2
+    relisten = gemini.calls[1]["json"]["contents"][0]["parts"][0]["text"]
+    assert "Listen again" in relisten
+    assert "no Korean" in relisten
+
+
+def test_a_relisten_that_stays_korean_keeps_the_first_transcript(monkeypatch) -> None:
+    gemini = FakeGemini([gemini_answer("야."), gemini_answer("어.")])
+    monkeypatch.setattr(speech_module.httpx, "AsyncClient", gemini)
+
+    text = asyncio.run(
+        FreeSpeech(free_settings()).transcribe(LOUD * 10, "multi", hint="en")
+    )
+
+    assert text == "야."  # never left silent by a failed second opinion
+    assert len(gemini.calls) == 2
+
+
+def test_a_korean_sentence_is_never_relistened_into_english(monkeypatch) -> None:
+    korean = "나 지금 삼 장까지 읽었어. 재밌더라."
+    gemini = FakeGemini([gemini_answer(korean)])
+    monkeypatch.setattr(speech_module.httpx, "AsyncClient", gemini)
+
+    text = asyncio.run(
+        FreeSpeech(free_settings()).transcribe(LOUD * 10, "multi", hint="en")
+    )
+
+    assert text == korean
+    assert len(gemini.calls) == 1  # a whole sentence is not second-guessed
+
+
+def test_the_language_of_the_last_turn_is_the_next_hint(tmp_path) -> None:
+    class HintSpeech(StubSpeech):
+        def __init__(self) -> None:
+            super().__init__(["Hello.", "What are you doing?"])
+            self.hints: list[str] = []
+
+        async def transcribe(self, ulaw, language, hint=""):
+            self.hints.append(hint)
+            return await super().transcribe(ulaw, language, hint)
+
+    speech = HintSpeech()
+    settings = Settings()
+    session = MediaStreamSession(
+        send=_noop_send,
+        engine=ConversationEngine(
+            store=Store(tmp_path / "hint.sqlite3"),
+            persona=load_persona(PERSONA_PATH),
+            llm=StubLLM(),
+            settings=settings,
+            phone="client:hint",
+        ),
+        speech=speech,
+        settings=settings,
+        phone="client:hint",
+    )
+
+    asyncio.run(session._handle_audio_utterance(LOUD * 10))
+    asyncio.run(session._handle_audio_utterance(LOUD * 10))
+
+    assert speech.hints == ["", "en"]
+    assert session.heard_language == "en"
+
+
+async def _noop_send(payload):
+    return None
