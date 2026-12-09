@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: character-hotline
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PUBLIC_HOST
+        sync: false
+      - key: PUBLIC_SCHEME
+        value: https
+      - key: TWILIO_ACCOUNT_SID
+        sync: false
+      - key: TWILIO_AUTH_TOKEN
+        sync: false
+      - key: TWILIO_FROM_NUMBER
+        sync: false
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: LLM_MODEL
+        value: gemini-2.5-flash
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: PERSONA_PATH
+        value: personas/miso.json
+      - key: DATABASE_PATH
+        value: /var/data/hotline.sqlite3
+    disk:
+      name: hotline-data
+      mountPath: /var/data
+      sizeGB: 1
