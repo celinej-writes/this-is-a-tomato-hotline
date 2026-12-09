@@ -228,13 +228,16 @@ def test_synthesize_returns_whole_20ms_ulaw_frames(monkeypatch) -> None:
         return TONE_MP3
 
     monkeypatch.setattr(speech_module, "_edge_mp3", fake_edge)
-    frames = asyncio.run(FreeSpeech(free_settings()).synthesize("Hello there.", "en-US"))
+    settings = free_settings()
+    frames = asyncio.run(FreeSpeech(settings).synthesize("Hello there.", "en-US"))
 
     assert frames
     assert all(len(frame) == FRAME_BYTES for frame in frames)
     assert ulaw_rms(b"".join(frames)) > 100
     assert seen["voice"] == "en-US-AriaNeural"
-    assert seen["rate"] == "+0%"
+    # the configured pace is what reaches edge-tts (default is a touch faster
+    # than natural speed so a short reply does not run long)
+    assert seen["rate"] == settings.free_tts_rate == "+8%"
 
 
 def test_korean_sentences_use_the_korean_voice(monkeypatch) -> None:

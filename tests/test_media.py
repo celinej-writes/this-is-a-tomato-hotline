@@ -28,7 +28,11 @@ from app.audio import (  # noqa: E402
 from app.config import Settings  # noqa: E402
 from app.engine import ConversationEngine  # noqa: E402
 from app.llm import StubLLM  # noqa: E402
-from app.media import MediaStreamSession, parse_client_params  # noqa: E402
+from app.media import (  # noqa: E402
+    MediaStreamSession,
+    parse_client_params,
+    split_sentences,
+)
 from app.persona import load_persona  # noqa: E402
 from app.speech import StubSpeech  # noqa: E402
 from app.store import Store  # noqa: E402
@@ -45,6 +49,13 @@ def voiced(n: int = 10) -> list[bytes]:
 
 def silent(n: int = 40) -> list[bytes]:
     return [QUIET] * n
+
+
+def tone_frame(rms: int) -> bytes:
+    """One 20 ms frame of a steady tone at (about) the given RMS."""
+    amplitude = rms * math.sqrt(2)
+    samples = [int(amplitude * math.sin(index / 3.0)) for index in range(160)]
+    return pcm16_to_ulaw(struct.pack("<160h", *samples))
 
 
 # ---------------------------------------------------------------------------
@@ -78,7 +89,12 @@ def test_wav_wrapper() -> None:
 # ---------------------------------------------------------------------------
 # Session
 # ---------------------------------------------------------------------------
-def make_session(tmp_path, script: list[str] | None = None, params: dict | None = None):
+def make_session(
+    tmp_path,
+    script: list[str] | None = None,
+    params: dict | None = None,
+    speech: StubSpeech | None = None,
+):
     store = Store(tmp_path / "media.sqlite3")
     persona = load_persona(PERSONA_PATH)
     settings = Settings()
@@ -89,7 +105,7 @@ def make_session(tmp_path, script: list[str] | None = None, params: dict | None 
         settings=settings,
         phone="client:test",
     )
-    speech = StubSpeech(script)
+    speech = speech or StubSpeech(script)
     sent: list[dict] = []
 
     async def send(payload):
@@ -177,18 +193,64 @@ def test_short_noise_does_not_open_a_turn(tmp_path) -> None:
     assert speech.transcribed == []
 
 
-def test_barge_in_clears_queued_audio(tmp_path) -> None:
+def test_barge_in_waits_out_the_guard_and_needs_three_frames(tmp_path) -> None:
     session, sent, speech, store = make_session(tmp_path)
 
     async def go():
         await session.on_message(start_message())
+        # Two loud frames are not a voice cutting in.
+        for message in audio_frames(voiced(2)):
+            await session.on_message(message)
+        assert session.barge_ins == 0
+        # Three more, still inside her own first 400 ms: that is the speaker.
         for message in audio_frames(voiced(3)):
+            await session.on_message(message)
+        assert session.barge_ins == 0
+        # Past the guard, a held loud voice does stop her.
+        session._playback_started -= 1.0
+        for message in audio_frames(voiced(3)):
+            await session.on_message(message)
+        assert session.barge_ins == 1
+
+    asyncio.run(go())
+    clears = [m for m in sent if m["event"] == "clear"]
+    assert len(clears) == 1 and clears[0]["streamSid"] == "MZ1"
+    assert session.barge_ins_ignored >= 5
+
+
+def test_speaker_echo_never_barges_in(tmp_path) -> None:
+    """The character's own voice at -12 dB leaking back is not the caller."""
+    session, sent, speech, store = make_session(tmp_path)
+    echo = tone_frame(618)
+    assert 450 < ulaw_rms(echo) < 850  # matches the measured iPhone leak
+
+    async def go():
+        await session.on_message(start_message())
+        for message in audio_frames([echo] * 300):  # 6 s of it
+            await session.on_message(message)
+        await session.wait_for_turn()
+
+    asyncio.run(go())
+    assert session.barge_ins == 0
+    assert not [m for m in sent if m["event"] == "clear"]
+    # and it is not mistaken for an utterance either
+    assert speech.transcribed == []
+    assert session.turns == 0
+
+
+def test_a_real_voice_still_barges_in_at_telephone_level(tmp_path) -> None:
+    session, sent, speech, store = make_session(tmp_path)
+    voice = tone_frame(3621)  # the measured RMS of a real utterance
+
+    async def go():
+        await session.on_message(start_message())
+        session._playback_started -= 1.0
+        for message in audio_frames([voice] * 4):
             await session.on_message(message)
 
     asyncio.run(go())
     assert session.barge_ins == 1
-    clears = [m for m in sent if m["event"] == "clear"]
-    assert len(clears) == 1 and clears[0]["streamSid"] == "MZ1"
+    assert [m for m in sent if m["event"] == "clear"]
 
 
 def test_typed_fallback_uses_the_same_engine(tmp_path) -> None:
@@ -224,3 +286,200 @@ def test_parse_client_params() -> None:
         "chapter": "12",
     }
     assert parse_client_params({"chapter": "", "direction": "none"}) == {}
+
+
+# ---------------------------------------------------------------------------
+# Sentence-at-a-time speech
+# ---------------------------------------------------------------------------
+def test_split_sentences_keeps_every_character() -> None:
+    assert split_sentences("Hello? ... Yes, this is Da-jung. Who is this?") == [
+        "Hello?",
+        "... Yes, this is Da-jung.",
+        "Who is this?",
+    ]
+    assert split_sentences("안녕. 나는 지금 삼 장까지 읽었어! 재밌더라?") == [
+        "안녕.",
+        "나는 지금 삼 장까지 읽었어!",
+        "재밌더라?",
+    ]
+    assert split_sentences("   ") == []
+    long_text = "word " * 100
+    pieces = split_sentences(long_text)
+    assert "".join(pieces).replace(" ", "") == long_text.replace(" ", "")
+
+
+class RecordingSpeech(StubSpeech):
+    """A speech stub that records the order of synthesis and sending."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[tuple[str, str]] = []
+        self.gate = asyncio.Event()
+        self.block_after_first = False
+
+    async def synthesize(self, text: str, language: str) -> list[bytes]:
+        self.events.append(("synth", text))
+        if self.block_after_first and len([e for e in self.events if e[0] == "synth"]) > 1:
+            await self.gate.wait()
+        return await super().synthesize(text, language)
+
+
+def test_first_sentence_is_sent_before_the_second_is_made(tmp_path) -> None:
+    speech = RecordingSpeech()
+    session, sent, _, store = make_session(tmp_path, speech=speech)
+
+    async def send(payload):
+        sent.append(payload)
+        if payload["event"] == "media":
+            speech.events.append(("send", ""))
+
+    session._send = send
+
+    async def go():
+        session.stream_sid = "MZ1"
+        await session.speak("First sentence here. Second one follows. Third one too.")
+
+    asyncio.run(go())
+    order = [kind for kind, _ in speech.events]
+    assert order[0] == "synth" and speech.events[0][1] == "First sentence here."
+    # audio leaves the server before the next sentence is synthesized
+    assert "send" in order[1:3]
+    assert order.index("send") < order.index("synth", 1)
+    assert speech.spoken == [
+        "First sentence here.",
+        "Second one follows.",
+        "Third one too.",
+    ]
+    assert session.turns == 1  # one reply, one turn — not one per sentence
+    assert len([m for m in sent if m["event"] == "mark"]) == 1
+
+
+def test_barge_in_stops_the_sentences_not_yet_made(tmp_path) -> None:
+    speech = RecordingSpeech()
+    speech.block_after_first = True
+    session, sent, _, store = make_session(tmp_path, speech=speech)
+
+    async def go():
+        session.stream_sid = "MZ1"
+        task = asyncio.create_task(session.speak("One. Two. Three."))
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if speech.spoken:
+                break
+        await session._barge_in()
+        speech.gate.set()
+        await task
+
+    asyncio.run(go())
+    assert speech.spoken == ["One.", "Two."] or speech.spoken == ["One."]
+    # the third sentence is never made once the caller has cut in
+    made = [payload for kind, payload in speech.events if kind == "synth"]
+    assert made == ["One.", "Two."]
+    assert [m for m in sent if m["event"] == "clear"]
+    # she did start answering, so the interrupted reply still counts as one turn
+    assert session.turns == 1
+
+
+def test_utterance_during_a_turn_is_answered_next(tmp_path) -> None:
+    class SlowSpeech(StubSpeech):
+        def __init__(self) -> None:
+            super().__init__(["I'm at chapter 20", "I'm at chapter 30"])
+            self.gate = asyncio.Event()
+            self.started = asyncio.Event()
+            self.calls = 0
+
+        async def transcribe(self, ulaw: bytes, language: str) -> str:
+            self.calls += 1
+            if self.calls == 1:
+                self.started.set()
+                await self.gate.wait()
+            return await super().transcribe(ulaw, language)
+
+    speech = SlowSpeech()
+    session, sent, _, store = make_session(tmp_path, speech=speech)
+
+    async def go():
+        await session.on_message(start_message())
+        for message in audio_frames(voiced(10) + silent(40)):
+            await session.on_message(message)
+        await speech.started.wait()
+        # The caller says something else while the first turn is in flight.
+        for message in audio_frames(voiced(10) + silent(40)):
+            await session.on_message(message)
+        assert len(session._pending) == 1
+        speech.gate.set()
+        await session.wait_for_turn()
+
+    asyncio.run(go())
+    assert speech.transcribed == ["I'm at chapter 20", "I'm at chapter 30"]
+    assert session.turns == 2
+    assert store.dump_reader("client:test", total=40)["reader"]["progress_chapter"] == 30
+
+
+def test_close_ends_the_call_even_with_a_turn_in_flight(tmp_path) -> None:
+    class StuckSpeech(StubSpeech):
+        def __init__(self) -> None:
+            super().__init__(["I'm at chapter 20"])
+            self.gate = asyncio.Event()
+            self.started = asyncio.Event()
+
+        async def transcribe(self, ulaw: bytes, language: str) -> str:
+            self.started.set()
+            await self.gate.wait()
+            return ""
+
+    speech = StuckSpeech()
+    session, sent, _, store = make_session(tmp_path, speech=speech)
+
+    async def go():
+        await session.on_message(start_message())
+        for message in audio_frames(voiced(10) + silent(40)):
+            await session.on_message(message)
+        await speech.started.wait()
+        await session.close()  # no `stop` event, the socket just went away
+
+    asyncio.run(go())
+    assert session.closed
+    calls = store.call_log(5)
+    assert calls and calls[0]["ended_at"] is not None
+
+
+def test_live_state_reports_what_was_heard_and_said(tmp_path) -> None:
+    published: list[dict] = []
+    store = Store(tmp_path / "live.sqlite3")
+    persona = load_persona(PERSONA_PATH)
+    settings = Settings()
+    engine = ConversationEngine(
+        store=store,
+        persona=persona,
+        llm=StubLLM(),
+        settings=settings,
+        phone="client:live",
+    )
+
+    async def send(payload):
+        return None
+
+    session = MediaStreamSession(
+        send=send,
+        engine=engine,
+        speech=StubSpeech(["I'm at chapter 20"]),
+        settings=settings,
+        phone="client:live",
+        on_state=published.append,
+    )
+
+    async def go():
+        await session.on_message(start_message())
+        for message in audio_frames(voiced(10) + silent(40)):
+            await session.on_message(message)
+        await session.wait_for_turn()
+
+    asyncio.run(go())
+    assert [state["status"] for state in published][:2] == ["speaking", "listening"]
+    assert any(state["status"] == "thinking" for state in published)
+    last = published[-1]
+    assert last["heard"] == "I'm at chapter 20"
+    assert last["said"] and last["turns"] == 1
+    assert last["status"] == "listening"
+    assert last["chapter"] == 20

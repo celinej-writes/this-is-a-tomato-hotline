@@ -117,6 +117,7 @@ class ConversationEngine:
             self.reader,
             self.memories,
             list(self.store.pending_callbacks(self.phone)),
+            max_words=self.settings.max_reply_words,
         )
 
     def set_position(self, chapter: int, direction: str | None = None) -> ReadingPosition:

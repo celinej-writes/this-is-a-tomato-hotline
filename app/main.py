@@ -13,6 +13,7 @@ Endpoints
     POST /calls/outbound     start an outbound PSTN call
     GET  /demo               small author dashboard (calls, reader positions)
     GET  /demo/reader/{id}   JSON state for one reader
+    GET  /demo/live/{id}     what the call is doing right now (page polls it)
 
 Two voice transports, one engine:
   * media (default) — browser/phone audio is mu-law over Media Streams and we
@@ -61,6 +62,31 @@ SPEECH = build_speech(settings)
 
 TWILIO_API = "https://api.twilio.com/2010-04-01"
 SDK_URL = "https://cdn.jsdelivr.net/npm/@twilio/voice-sdk@2/dist/twilio.min.js"
+
+
+class LiveRegistry:
+    """The last thing each call heard and said, kept in memory for /demo/live.
+
+    A browser call has no other feedback: if the microphone is muted or the
+    transcriber hears nothing, the page would show a connected call with no
+    voice and no explanation. This is the smallest thing that fixes that, and
+    it holds no audio and nothing about other callers.
+    """
+
+    def __init__(self, limit: int = 200) -> None:
+        self._items: dict[str, dict[str, Any]] = {}
+        self._limit = limit
+
+    def update(self, identity: str, state: dict[str, Any]) -> None:
+        self._items[identity] = state
+        while len(self._items) > self._limit:
+            self._items.pop(next(iter(self._items)), None)
+
+    def get(self, identity: str) -> dict[str, Any] | None:
+        return self._items.get(identity)
+
+
+LIVE = LiveRegistry()
 
 
 # ---------------------------------------------------------------------------
@@ -412,7 +438,21 @@ async def media_socket(websocket: WebSocket) -> None:
 
     try:
         while True:
-            message = await websocket.receive_json()
+            try:
+                message = await asyncio.wait_for(
+                    websocket.receive_json(),
+                    timeout=max(5, settings.media_idle_timeout_s),
+                )
+            except asyncio.TimeoutError:
+                # A live stream sends a frame every 20 ms. This long without one
+                # means the call is gone even though no `stop` arrived, so the
+                # call row is closed here instead of staying open forever.
+                logger.info(
+                    "media stream %s silent for %ss; closing the call",
+                    call_sid or phone,
+                    settings.media_idle_timeout_s,
+                )
+                break
             event = message.get("event")
             if session is None:
                 if event != "start":
@@ -440,6 +480,7 @@ async def media_socket(websocket: WebSocket) -> None:
                     phone=phone,
                     call_sid=call_sid,
                     params=params,
+                    on_state=lambda state, who=phone: LIVE.update(who, state),
                 )
             await session.on_message(message)
     except WebSocketDisconnect:
@@ -448,7 +489,15 @@ async def media_socket(websocket: WebSocket) -> None:
         logger.exception("media stream failed")
     finally:
         if session is not None:
-            await session.close()
+            try:
+                await session.close()
+            except Exception:
+                # Whatever happened to the socket, the call row must be closed.
+                logger.exception("closing media session %s failed", call_sid)
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -493,6 +542,36 @@ async def healthz() -> JSONResponse:
 @app.get("/demo/reader/{ident}")
 async def demo_reader(ident: str) -> JSONResponse:
     return JSONResponse(STORE.dump_reader(normalize_phone(ident), total=PERSONA.chapters_total))
+
+
+@app.get("/demo/live/{ident}")
+async def demo_live(ident: str) -> JSONResponse:
+    """What this call is doing right now, for the /webcall page to poll.
+
+    Returns a status the caller can read (listening / thinking / speaking), the
+    last thing they said, the last thing the character said, and the turn count.
+    No audio, no other callers, no phone numbers.
+    """
+    phone = ident if ident.startswith("client:") else normalize_phone(ident)
+    state = LIVE.get(phone)
+    if state is not None:
+        return JSONResponse({"ok": True, "identity": phone, **state})
+    reader = STORE.dump_reader(phone, total=PERSONA.chapters_total)
+    return JSONResponse(
+        {
+            "ok": True,
+            "identity": phone,
+            "status": "idle",
+            "heard": "",
+            "said": "",
+            "turns": 0,
+            "barge_ins": 0,
+            "chapter": reader["reader"]["progress_chapter"],
+            "direction": reader["reader"]["reading_direction"],
+            "started_at": None,
+            "updated_at": None,
+        }
+    )
 
 
 @app.get("/demo", response_class=HTMLResponse)
@@ -555,6 +634,17 @@ async def webcall() -> str:
  .call:disabled {{ opacity: .5; cursor: default; }}
  #status {{ margin-top: 16px; font-size: 14px; color: #6b645c; min-height: 20px; }}
  #log {{ margin-top: 18px; font-size: 13px; color: #6b645c; white-space: pre-wrap; }}
+ .live {{ margin-top: 16px; border-top: 1px solid #eee7dd; padding-top: 14px; }}
+ .live-status {{ display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 600; }}
+ .dot {{ width: 9px; height: 9px; border-radius: 50%; background: #bdb5aa; flex: none; }}
+ .dot.listening {{ background: #2e9e5b; }}
+ .dot.thinking {{ background: #d08a1c; }}
+ .dot.speaking {{ background: #c0392b; }}
+ .live-line {{ margin-top: 10px; font-size: 13.5px; }}
+ .live-tag {{ display: block; color: #8a8279; font-size: 11.5px; letter-spacing: .02em;
+              text-transform: uppercase; margin-bottom: 2px; }}
+ .live-line div {{ color: #1d1b18; line-height: 1.45; word-break: break-word; }}
+ .live-line div.empty {{ color: #a9a199; }}
  .note {{ font-size: 12.5px; color: #8a8279; margin-top: 18px; line-height: 1.6; }}
 </style></head>
 <body><main>
@@ -576,17 +666,79 @@ async def webcall() -> str:
    </div>
    <button class="call" id="call" type="button">Call</button>
    <div id="status">Ready.</div>
+   <div id="live" class="live" hidden>
+     <div class="live-status"><span class="dot" id="live-dot"></span><span id="live-status">Waiting for the line…</span></div>
+     <div class="live-line">
+       <span class="live-tag">내가 한 말 · You said</span>
+       <div id="live-heard" class="empty">—</div>
+     </div>
+     <div class="live-line">
+       <span class="live-tag">다정이 말 · Da-jung said</span>
+       <div id="live-said" class="empty">—</div>
+     </div>
+   </div>
    <div id="log"></div>
  </div>
  <p class="note">Your microphone audio goes to Twilio and is transcribed to answer you.
-   Nothing is recorded by this page. Use headphones to avoid echo.</p>
+   Nothing is recorded by this page, and the readout below only shows the last
+   thing heard and said on this call. Use headphones to avoid echo.</p>
 </main>
 <script src="{SDK_URL}"></script>
 <script>
 const statusEl = document.getElementById('status');
 const logEl = document.getElementById('log');
 const callBtn = document.getElementById('call');
-let device = null, call = null;
+const liveEl = document.getElementById('live');
+const liveStatusEl = document.getElementById('live-status');
+const liveDotEl = document.getElementById('live-dot');
+const liveHeardEl = document.getElementById('live-heard');
+const liveSaidEl = document.getElementById('live-said');
+let device = null, call = null, pollTimer = null;
+
+// What the server says the call is doing right now. The page asks once a second,
+// so a muted microphone or a missed word is visible instead of silent.
+const LIVE_LABELS = {{
+  idle: 'Waiting for the line… · 연결 대기',
+  listening: '지금 듣고 있어요 · Listening',
+  thinking: '다정이 생각 중… · Thinking',
+  speaking: '다정이 답변 중 · Speaking',
+  ended: '통화가 끝났어요 · Call ended',
+}};
+
+function liveIdentity() {{
+  return 'client:' + identity();
+}}
+
+function paintLive(data) {{
+  const state = (data && data.status) || 'idle';
+  liveStatusEl.textContent = LIVE_LABELS[state] || LIVE_LABELS.idle;
+  liveDotEl.className = 'dot ' + (state === 'ended' ? '' : state);
+  const heard = (data && data.heard) || '';
+  const said = (data && data.said) || '';
+  liveHeardEl.textContent = heard || '—';
+  liveSaidEl.textContent = said || '—';
+  liveHeardEl.className = heard ? '' : 'empty';
+  liveSaidEl.className = said ? '' : 'empty';
+}}
+
+async function pollLive() {{
+  try {{
+    const res = await fetch('/demo/live/' + encodeURIComponent(liveIdentity()), {{ cache: 'no-store' }});
+    if (res.ok) paintLive(await res.json());
+  }} catch (e) {{ /* the line is more important than the readout */ }}
+}}
+
+function startLive() {{
+  liveEl.hidden = false;
+  if (pollTimer) return;
+  pollLive();
+  pollTimer = setInterval(pollLive, 1000);
+}}
+
+function stopLive() {{
+  if (pollTimer) {{ clearInterval(pollTimer); pollTimer = null; }}
+  pollLive();
+}}
 
 function log(line) {{
   logEl.textContent = (line + "\\n" + logEl.textContent).slice(0, 1200);
@@ -632,8 +784,8 @@ async function start() {{
     }};
     statusEl.textContent = 'Calling…';
     call = await device.connect({{ params }});
-    call.on('accept', () => {{ statusEl.textContent = 'Connected — say hello.'; callBtn.textContent = 'Hang up'; callBtn.classList.add('end'); callBtn.disabled = false; }});
-    call.on('disconnect', () => {{ statusEl.textContent = 'Call ended.'; callBtn.textContent = 'Call'; callBtn.classList.remove('end'); callBtn.disabled = false; log('call disconnected'); }});
+    call.on('accept', () => {{ statusEl.textContent = 'Connected — say hello.'; callBtn.textContent = 'Hang up'; callBtn.classList.add('end'); callBtn.disabled = false; liveEl.hidden = false; startLive(); }});
+    call.on('disconnect', () => {{ statusEl.textContent = 'Call ended.'; callBtn.textContent = 'Call'; callBtn.classList.remove('end'); callBtn.disabled = false; log('call disconnected'); stopLive(); }});
     call.on('error', (err) => {{ statusEl.textContent = 'Call error: ' + err.message; log('call error: ' + err.message); callBtn.disabled = false; }});
   }} catch (err) {{
     statusEl.textContent = err.message;

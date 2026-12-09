@@ -181,11 +181,21 @@ docs/          architecture write-up (the optional submission item)
 ## Operational notes
 
 - **Latency (media path)**: energy VAD cuts the utterance ~700 ms after the
-  caller stops; STT → LLM → TTS then streams in 20 ms frames. The first audible
-  reply lands around 1.2–1.8 s with OpenAI audio; the Relay path is faster per
-  turn but needs an upgraded account.
-- **Barge-in**: while our audio is still queued, a voiced frame triggers a
-  `clear` message so the character stops mid-sentence.
+  caller stops; the reply is then streamed sentence by sentence in 20 ms frames,
+  so the first audible words land on the first synthesized sentence instead of
+  after the whole reply. The Relay path is faster per turn but needs an upgraded
+  account.
+- **Barge-in**: while our audio is still queued, a real voice stops her mid-sentence
+  with a `clear`. Two guards keep a speaker's own echo from doing it: the energy
+  floor (1500) sits above the measured leak of her voice back into the microphone
+  (RMS 618) and below a real voice (RMS 3621), and a barge-in also has to hold
+  its own threshold for 3 frames (60 ms) after the first 400 ms of playback.
+- **Sentence streaming**: a reply is synthesized and sent one sentence at a time,
+  so the first words leave while the rest is still being made, and a barge-in
+  stops the sentences that have not been made yet.
+- **Live readout**: `/demo/live/{identity}` returns what the call is doing
+  (listening / thinking / speaking), the last thing heard and the last thing said;
+  `/webcall` polls it once a second and shows it under the call button.
 - **Marks**: every reply ends with a `mark`; the returned mark tells the session
   playback finished.
 - **Caller identity**: a browser caller is stored as `client:<identity>`, so the

@@ -47,7 +47,7 @@ Under the hood the character is a single JSON file: bio, world facts, speaking r
 - **A palindrome makes "progress" two-dimensional.** A single chapter number is not enough: the same chapter means a different date depending on the end you started from. We ended up with a small reading model (read set + character moment) that everything else — prompt, tools, guard, dashboard — consumes.
 - **Spoilers are unforgivable in a fiction product.** A prompt is not a guarantee, so the guard is code that rewrites the reply.
 - **The trial account has no Conversation Relay.** Rather than pay for an upgrade, we built the Media Streams bridge ourselves — which turned out to be the more interesting engineering story, and the reason judges can try it from a browser with nothing installed.
-- **Latency is the experience.** Replies are capped near 60 words, endpointing is tuned to 700 ms of silence, and the first audio frame is sent as soon as the first sentence synthesizes.
+- **Latency is the experience.** Replies are capped near 35 words and spoken one sentence at a time — the first audio frame leaves as soon as that sentence synthesizes, not after the whole reply — and endpointing waits out 700 ms of silence while the energy floor stays above a phone speaker's echo.
 
 ## Accomplishments we are proud of
 

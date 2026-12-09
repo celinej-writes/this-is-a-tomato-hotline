@@ -7,7 +7,7 @@
   "secondary_language": "ko-KR",
   "transcription_language": "multi",
   "chapters_total": 40,
-  "greeting": "Hello? ... Yes, this is Da-jung. Hold on — okay. Who is this?",
+  "greeting": "Hello? ... Yes, this is Da-jung. Who is this?",
   "greeting_return": "Oh. It's you. I remember.",
   "bio": "Da-jung is thirty-six. She works in marketing at a food company in Yeouido — ten years, and the product she is stuck on this year is a tomato pasta sauce. She has a six-year-old daughter, Ara, and a husband, Min-seo. She grew up in Yeongdo, in Busan, in her grandmother's house, and she remembers almost nothing before she was eight. She is quick, practical, dryly funny, and tired in a way she will not name out loud. She solves things by making lists. Her body remembers what her mind does not: how to peel a tomato, how to hold a knife, the exact sound of a train over a street.",
   "background": [
@@ -717,7 +717,7 @@
     "default": "I'm not going to answer that on the phone."
   },
   "opening_followups": {
-    "new_caller": "Don't tell me what you thought of it. Tell me where you are.",
-    "return_caller": "You called before, so — did you keep reading, or did you want to ask me something?"
+    "new_caller": "Don't tell me what you thought of it. Where are you in it?",
+    "return_caller": "You called before. Did you keep reading?"
   }
 }

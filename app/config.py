@@ -58,7 +58,9 @@ class Settings:
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
     max_tool_rounds: int = int(os.getenv("MAX_TOOL_ROUNDS", "3"))
     # Reply length budget keeps turns short, which keeps the call feeling live.
-    max_reply_words: int = int(os.getenv("MAX_REPLY_WORDS", "60"))
+    # 35 words ≈ 7-9 s of speech; the whole reply is synthesized sentence by
+    # sentence, so the caller hears the first one while the rest is made.
+    max_reply_words: int = int(os.getenv("MAX_REPLY_WORDS", "35"))
 
     # --- speech (Media Streams path) -------------------------------------
     # stub | free | openai.  free = Gemini STT + Edge neural TTS (0원).
@@ -73,13 +75,26 @@ class Settings:
     gemini_stt_model: str = os.getenv("GEMINI_STT_MODEL", "gemini-3.1-flash-lite")
     free_tts_engine: str = os.getenv("FREE_TTS_ENGINE", "edge").strip().lower()
     free_tts_fallback: bool = _env_bool("FREE_TTS_FALLBACK", True)
-    free_tts_rate: str = os.getenv("FREE_TTS_RATE", "+0%")
+    # +8% trims ~1 s off a two-sentence reply and still sounds unhurried.
+    free_tts_rate: str = os.getenv("FREE_TTS_RATE", "+8%")
     openai_tts_speed: float = float(os.getenv("OPENAI_TTS_SPEED", "1.0"))
     # Endpointing: how loud, how long, how patient.
-    media_energy_threshold: int = int(os.getenv("MEDIA_ENERGY_THRESHOLD", "700"))
+    # 1,500 sits between a phone speaker's echo leaking into the microphone
+    # (measured RMS 618 at -12 dB) and a real voice (measured RMS 3,621).
+    media_energy_threshold: int = int(os.getenv("MEDIA_ENERGY_THRESHOLD", "1500"))
     media_silence_ms: int = int(os.getenv("MEDIA_SILENCE_MS", "700"))
     media_min_speech_ms: int = int(os.getenv("MEDIA_MIN_SPEECH_MS", "200"))
     media_max_utterance_ms: int = int(os.getenv("MEDIA_MAX_UTTERANCE_MS", "15000"))
+    # A reply begins with the character's own voice coming back off the phone's
+    # speaker, so nothing in the first moments of playback can be the caller.
+    barge_in_guard_ms: int = int(os.getenv("BARGE_IN_GUARD_MS", "400"))
+    # Stopping her mid-sentence takes a real voice: this level for this many
+    # consecutive 20 ms frames (3 × 20 ms = 60 ms).
+    barge_in_threshold: int = int(os.getenv("BARGE_IN_THRESHOLD", "1500"))
+    barge_in_frames: int = int(os.getenv("BARGE_IN_FRAMES", "3"))
+    # A live stream sends a frame every 20 ms; silence this long means the call
+    # is gone even when Twilio never sent a `stop`.
+    media_idle_timeout_s: int = int(os.getenv("MEDIA_IDLE_TIMEOUT_S", "20"))
 
     # --- data -----------------------------------------------------------
     database_path: Path = Path(os.getenv("DATABASE_PATH", "data/hotline.sqlite3"))

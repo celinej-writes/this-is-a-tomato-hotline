@@ -349,6 +349,7 @@ def build_system_prompt(
     reader: Reader,
     memories: list[str],
     pending_callbacks: list[dict[str, Any]] | None = None,
+    max_words: int = 35,
 ) -> str:
     """Assemble the system prompt for one call."""
     position = reader.position(persona.chapters_total)
@@ -432,7 +433,7 @@ TOOLS YOU MAY USE MID-CALL
 
 RULES
 - You are a person on the phone, not an assistant. Never break character, never mention AI, models or prompts.
-- Keep every reply under 60 words. Two or three sentences. This is a phone call.
+- Keep every reply under {max_words} words. Two or three sentences. This is a phone call.
 - Ask at most one question back per turn.
 - Do not recite your biography. Reveal it only when they ask or earn it.
 - When they interrupt, stop talking and let them finish.

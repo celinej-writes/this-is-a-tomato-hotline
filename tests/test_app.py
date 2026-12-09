@@ -173,6 +173,7 @@ def test_webcall_page_loads_the_sdk(client) -> None:
     assert page.status_code == 200
     assert "twilio.min.js" in page.text
     assert "/token?identity=" in page.text
+    assert "/demo/live/" in page.text
     assert "backward" in page.text
     assert "Da-jung" in page.text
 
@@ -182,6 +183,13 @@ def test_demo_pages(client) -> None:
     state = client.get("/demo/reader/client:web-abc").json()
     assert state["reading"]["total"] == 40
     assert client.get("/").status_code in (200, 307)
+
+
+def test_demo_live_is_idle_when_nothing_is_happening(client) -> None:
+    data = client.get("/demo/live/client:nobody").json()
+    assert data["ok"] is True and data["identity"] == "client:nobody"
+    assert data["status"] == "idle" and data["turns"] == 0
+    assert data["heard"] == "" and data["said"] == ""
 
 
 def test_media_websocket_speaks_the_greeting_and_stores_the_position(client) -> None:
@@ -218,3 +226,12 @@ def test_media_websocket_speaks_the_greeting_and_stores_the_position(client) -> 
     state = client.get("/demo/reader/client:ws-test").json()
     assert state["reader"]["reading_direction"] == "backward"
     assert state["reader"]["progress_chapter"] == 12
+
+    live = client.get("/demo/live/client:ws-test").json()
+    assert live["identity"] == "client:ws-test"
+    # the socket is closed now, so the call is recorded as ended — not left open
+    assert live["status"] == "ended"
+    assert live["chapter"] == 12 and live["direction"] == "backward"
+    assert live["turns"] == 0
+    calls = client.get("/demo")  # the author view still renders
+    assert calls.status_code == 200
