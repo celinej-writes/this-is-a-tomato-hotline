@@ -82,10 +82,15 @@ Expose it with `ngrok http 8000` for development, or deploy with `render.yaml`.
 4. Open `https://<host>/webcall`, choose a reading direction and chapter, press
    **Call**. The page fetches `/token`, registers `Twilio.Device`, and connects.
 
-For a real conversation set `SPEECH_PROVIDER=openai` and `OPENAI_API_KEY` (and
-`LLM_PROVIDER=gemini|openai` with the matching key). With the stub providers the
-whole call path still runs — audio is silence and transcripts come from the
-stub — which is what the tests and the offline simulator use.
+For a real conversation there are two ways, and the cheap one is the default
+here: **`SPEECH_PROVIDER=free`** turns the caller's voice into text with the
+same free `GEMINI_API_KEY` the model uses, and speaks back through Microsoft's
+Edge neural voices (`edge-tts` — no key, no quota), with `gTTS` as an automatic
+second engine. Nothing in that path is billed. `SPEECH_PROVIDER=openai` +
+`OPENAI_API_KEY` is the paid alternative (transcription + `gpt-4o-mini-tts`).
+With the stub providers the whole call path still runs — audio is silence and
+transcripts come from the stub — which is what the tests and the offline
+simulator use.
 
 > **Trial accounts:** Conversation Relay is not included in a trial allowance, so
 > `VOICE_MODE=relay` needs an upgraded account. A trial also expires 30 days
@@ -104,11 +109,14 @@ stub — which is what the tests and the offline simulator use.
 | `TOKEN_TTL_SECONDS` | access-token lifetime (default 3600) |
 | `VOICE_MODE` | `media` (default, trial-safe) or `relay` (Conversation Relay) |
 | `MEDIA_WS_SECRET` | optional shared secret appended to the `/media` WebSocket URL |
-| `SPEECH_PROVIDER` | `stub` (default) or `openai` (STT + TTS) |
-| `STT_MODEL` / `TTS_MODEL` / `TTS_VOICE` | OpenAI audio models and voice |
+| `SPEECH_PROVIDER` | `stub` (default) · `free` (Gemini STT + Edge TTS, $0) · `openai` |
+| `TTS_VOICE` | an Edge voice name (`en-US-AriaNeural`, `ko-KR-SunHiNeural`); ignored by the free path unless it ends in `Neural` |
+| `GEMINI_STT_MODEL` | Gemini model that reads the audio (default `gemini-3.1-flash-lite`) |
+| `FREE_TTS_ENGINE` / `FREE_TTS_FALLBACK` / `FREE_TTS_RATE` | `edge` (default) or `gtts`; fall back to gTTS; speaking rate |
+| `STT_MODEL` / `TTS_MODEL` | OpenAI audio models (openai path only) |
 | `MEDIA_ENERGY_THRESHOLD` / `MEDIA_SILENCE_MS` / `MEDIA_MIN_SPEECH_MS` | endpointing |
 | `LLM_PROVIDER` | `stub` (default) / `gemini` / `openai` |
-| `LLM_MODEL` | e.g. `gemini-2.5-flash`, `gpt-4o-mini` |
+| `LLM_MODEL` | `gemini-3.1-flash-lite` (default; `gemini-2.5-flash` 404s for new keys), `gpt-4o-mini` |
 | `GEMINI_API_KEY` / `OPENAI_API_KEY` | provider keys (never commit) |
 | `PERSONA_PATH` | character bible (default `personas/dajung.json`) |
 | `VALIDATE_TWILIO_SIGNATURE` | `1` (default) — checks `X-Twilio-Signature` on webhooks |
@@ -154,7 +162,7 @@ week, which is why both directions stay coherent.
 app/
   main.py      FastAPI: /webcall, /token, /voice, /voice/webrtc, WS /ws and /media
   media.py     Media Streams bridge: mu-law in/out, endpointing, barge-in, marks
-  speech.py    SpeechPipeline: StubSpeech / OpenAISpeech (STT + TTS)
+  speech.py    SpeechPipeline: StubSpeech / FreeSpeech (Gemini + edge-tts) / OpenAISpeech
   audio.py     mu-law codec, RMS, resampler, WAV wrapper
   token.py     Twilio access tokens (Voice grant) without extra dependencies
   engine.py    ConversationEngine: LLM tool loop, memory, spoiler guard

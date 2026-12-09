@@ -26,17 +26,17 @@ services:
         value: media
       - key: MEDIA_WS_SECRET
         sync: false
-      # stub = no key needed (the whole call path still runs, audio is silence).
-      # Switch to openai (+ OPENAI_API_KEY) for real speech.
+      # free = Gemini listens (GEMINI_API_KEY) + Edge neural voices answer, $0.
+      # stub = silence (rehearsal) | openai = paid speech (+ OPENAI_API_KEY).
       - key: SPEECH_PROVIDER
-        value: stub
+        value: free
       - key: TTS_VOICE
         value: sage
       # stub = deterministic offline replies; gemini/openai need the matching key.
       - key: LLM_PROVIDER
         value: stub
       - key: LLM_MODEL
-        value: gemini-2.5-flash
+        value: gemini-3.1-flash-lite
       - key: GEMINI_API_KEY
         sync: false
       - key: OPENAI_API_KEY

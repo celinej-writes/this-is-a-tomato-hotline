@@ -23,7 +23,7 @@ A) WebRTC demo path (default; works on a trial account)
     ├─ mark    → playback finished
     └─ stop    → close call row
     │
-    ├─▶ app/speech.py  StubSpeech | OpenAISpeech (transcribe / synthesize)
+    ├─▶ app/speech.py  StubSpeech | FreeSpeech (Gemini + edge-tts) | OpenAISpeech
     ├─▶ app/engine.py  ConversationEngine (LLM tool loop → spoiler guard)
     ├─▶ app/tools.py → app/store.py (readers, memories, calls, callbacks)
     └─▶ Twilio REST: outbound callback call, follow-up SMS
@@ -154,6 +154,7 @@ enough for the judging window.
 | Conversation Relay is not in the trial allowance | `VOICE_MODE=media` is the default; Relay is opt-in |
 | Trial ends ~2027-01-08 (30 days from 2026-12-09) | The demo also stops working then, before judging (02-04…02-16) |
 | 75 voice minutes total | Rehearse with `SPEECH_PROVIDER=stub`; spend real minutes on final takes only |
+| Speech (STT/TTS) would be the real cost | `SPEECH_PROVIDER=free` keeps it at $0: Gemini's free tier listens, Edge neural voices speak |
 | Buying a number needs an upgrade | The browser path needs no number at all |
 
 Mitigation: a fresh trial account created close to the deadline (email + SMS

@@ -50,7 +50,9 @@ class Settings:
     # --- model ----------------------------------------------------------
     # stub | gemini | openai
     llm_provider: str = os.getenv("LLM_PROVIDER", "stub")
-    llm_model: str = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+    # gemini-2.5-flash is closed to new accounts (404); 3.1-flash-lite is the
+    # free-tier model that answers in ~1 s, which a phone turn can afford.
+    llm_model: str = os.getenv("LLM_MODEL", "gemini-3.1-flash-lite")
     gemini_api_key: str = os.getenv("GEMINI_API_KEY", "")
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -59,11 +61,19 @@ class Settings:
     max_reply_words: int = int(os.getenv("MAX_REPLY_WORDS", "60"))
 
     # --- speech (Media Streams path) -------------------------------------
-    # stub | openai.  OpenAI does both directions: transcription + voice.
+    # stub | free | openai.  free = Gemini STT + Edge neural TTS (0원).
+    # openai does both directions: transcription + voice.
     speech_provider: str = os.getenv("SPEECH_PROVIDER", "stub").strip().lower()
     stt_model: str = os.getenv("STT_MODEL", "gpt-4o-mini-transcribe")
     tts_model: str = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")
+    # An Edge voice name (…Neural) wins; otherwise the free path picks a voice
+    # by language, and OpenAI keeps using this as its voice name.
     tts_voice: str = os.getenv("TTS_VOICE", "sage")
+    # Free path: Gemini model that reads the 8 kHz WAV, + edge-tts behaviour.
+    gemini_stt_model: str = os.getenv("GEMINI_STT_MODEL", "gemini-3.1-flash-lite")
+    free_tts_engine: str = os.getenv("FREE_TTS_ENGINE", "edge").strip().lower()
+    free_tts_fallback: bool = _env_bool("FREE_TTS_FALLBACK", True)
+    free_tts_rate: str = os.getenv("FREE_TTS_RATE", "+0%")
     openai_tts_speed: float = float(os.getenv("OPENAI_TTS_SPEED", "1.0"))
     # Endpointing: how loud, how long, how patient.
     media_energy_threshold: int = int(os.getenv("MEDIA_ENERGY_THRESHOLD", "700"))
@@ -108,7 +118,12 @@ class Settings:
     def speech_ready(self) -> bool:
         if self.speech_provider == "stub":
             return True
-        return bool(self.openai_api_key if self.speech_provider == "openai" else False)
+        if self.speech_provider == "free":
+            # The free path needs no speech key, only the Gemini key to listen.
+            return bool(self.gemini_api_key)
+        if self.speech_provider == "openai":
+            return bool(self.openai_api_key)
+        return False
 
 
 settings = Settings()
