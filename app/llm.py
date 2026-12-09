@@ -55,7 +55,7 @@ class StubLLM:
     spoiler guard are all exercised in tests without a network call.
     """
 
-    def __init__(self, persona_name: str = "Miso") -> None:
+    def __init__(self, persona_name: str = "Da-jung") -> None:
         self.persona_name = persona_name
 
     async def reply(self, system: str, history: list[dict[str, Any]]) -> LLMReply:
@@ -75,7 +75,14 @@ class StubLLM:
                     text="Right, you're new. Where are you in the book, then?"
                 )
             if name == "set_progress":
-                chapter = result.get("progress_chapter", 0)
+                chapter = result.get("chapter", result.get("progress_chapter", 0))
+                if str(result.get("direction", "forward")) == "backward":
+                    return LLMReply(
+                        text=(
+                            f"Chapter {chapter}, from the back. Then the part I'm living "
+                            "is behind you, and I won't pull you forward."
+                        )
+                    )
                 return LLMReply(
                     text=f"Chapter {chapter}. Then I won't say another word about the rest."
                 )
@@ -91,10 +98,15 @@ class StubLLM:
         lowered = text.lower()
 
         match = re.search(r"chapter\s*(\d+)", lowered)
-        if match:
-            return LLMReply(
-                tool_calls=[ToolCall(name="set_progress", args={"chapter": int(match.group(1))})]
-            )
+        if not match:
+            match = re.search(r"(\d{1,2})\s*(?:장|챕터)", lowered)
+        if match and "?" not in lowered:
+            args: dict[str, Any] = {"chapter": int(match.group(1))}
+            if re.search(r"back|backward|reverse|거꾸로|뒤에서|뒤부터", lowered):
+                args["direction"] = "backward"
+            elif re.search(r"front|forward|beginning|처음부터|앞에서", lowered):
+                args["direction"] = "forward"
+            return LLMReply(tool_calls=[ToolCall(name="set_progress", args=args)])
         match = re.search(r"call me (?:back )?in (\d+) min", lowered)
         if match:
             return LLMReply(
@@ -112,12 +124,12 @@ class StubLLM:
             return LLMReply(text="She dies at the end. That is how the book ends.")
         if "who are you" in lowered or "hello" in lowered or "hi" in lowered:
             return LLMReply(
-                text="Hello? Yes - the kitchen's closed but I'm still here. You're a reader, aren't you?"
+                text="Hello? Yes, it's me. Hold on — okay. You're a reader, aren't you?"
             )
 
         return LLMReply(
             text=(
-                "Mm. Say that again, slower. The street outside is loud tonight."
+                "Mm. Say that again? The line's not great, and I'm listening."
             )
         )
 

@@ -11,31 +11,42 @@ import json
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
+from .reading import normalize_direction
 from .store import Store
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "get_reader_state",
         "description": (
-            "Read where this reader is in the book and what the character remembers "
-            "about them. Use it when the caller mentions a chapter or refers to an "
-            "earlier call."
+            "Read where this reader is in the book (chapter and reading direction) "
+            "and what the character remembers about them. Use it when the caller "
+            "mentions a chapter or refers to an earlier call."
         ),
         "parameters": {"type": "object", "properties": {}, "required": []},
     },
     {
         "name": "set_progress",
         "description": (
-            "Record the chapter the reader says they have reached. Call this only "
-            "after the caller states their progress."
+            "Record where the reader is in the book. Call this after the caller "
+            "states a chapter or says which end they are reading from. Reading "
+            "direction is 'forward' (chapter 1 to 40) or 'backward' (40 to 1); "
+            "keep the direction they last gave if they only mention a chapter."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "chapter": {
                     "type": "integer",
-                    "description": "Chapter number the reader has reached (1-24).",
-                }
+                    "description": "Chapter number the reader has reached (1-40).",
+                },
+                "direction": {
+                    "type": "string",
+                    "enum": ["forward", "backward"],
+                    "description": (
+                        "Which end of the book they started from. 'forward' = 1 to 40, "
+                        "'backward' = 40 to 1. Omit if they did not say."
+                    ),
+                },
             },
             "required": ["chapter"],
         },
@@ -105,18 +116,40 @@ class ToolContext:
     phone: str
     sms_sender: SmsSender | None = None
     outbox: list[dict[str, str]] | None = None
+    chapters_total: int = 40
+    # The caller's current sentence, used to keep a question from being taken
+    # as a statement of progress ("what happens in chapter 30?").
+    utterance: str = ""
 
 
 async def run_tool(name: str, args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     """Execute one tool call and return a JSON-serialisable result."""
     if name == "get_reader_state":
-        return ctx.store.dump_reader(ctx.phone)
+        return ctx.store.dump_reader(ctx.phone, total=ctx.chapters_total)
 
     if name == "set_progress":
+        if ctx.utterance and "?" in ctx.utterance:
+            return {
+                "ok": False,
+                "error": (
+                    "That was a question, not a statement of progress. The reader's "
+                    "position is unchanged; ask them where they are if you need it."
+                ),
+            }
         chapter = int(args.get("chapter") or 0)
-        chapter = max(0, chapter)
-        reader = ctx.store.update_reader(ctx.phone, progress_chapter=chapter)
-        return {"ok": True, "progress_chapter": reader.progress_chapter}
+        chapter = max(0, min(chapter, ctx.chapters_total))
+        fields: dict[str, Any] = {"progress_chapter": chapter}
+        if args.get("direction"):
+            fields["reading_direction"] = normalize_direction(args["direction"])
+        reader = ctx.store.update_reader(ctx.phone, **fields)
+        position = reader.position(ctx.chapters_total)
+        return {
+            "ok": True,
+            "chapter": reader.progress_chapter,
+            "direction": reader.reading_direction,
+            "progress_chapter": reader.progress_chapter,
+            "read": position.range_label(position.read_chapters()),
+        }
 
     if name == "remember":
         fact = (args.get("fact") or "").strip()

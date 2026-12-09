@@ -32,6 +32,18 @@ class Settings:
     twilio_account_sid: str = os.getenv("TWILIO_ACCOUNT_SID", "")
     twilio_auth_token: str = os.getenv("TWILIO_AUTH_TOKEN", "")
     twilio_from_number: str = os.getenv("TWILIO_FROM_NUMBER", "")
+    # WebRTC (Twilio Client). Access tokens are signed with an API Key; the
+    # TwiML App is the Voice URL a browser call is handed to.
+    twilio_api_key_sid: str = os.getenv("TWILIO_API_KEY_SID", "")
+    twilio_api_key_secret: str = os.getenv("TWILIO_API_KEY_SECRET", "")
+    twilio_twiml_app_sid: str = os.getenv("TWILIO_TWIML_APP_SID", "")
+    token_ttl_seconds: int = int(os.getenv("TOKEN_TTL_SECONDS", "3600"))
+    # How a call is handed to us: "media" = <Connect><Stream> (works on trial),
+    # "relay" = <Connect><ConversationRelay> (needs an upgraded account).
+    voice_mode: str = os.getenv("VOICE_MODE", "media").strip().lower()
+    # Media Streams WebSocket has no Twilio signature; a shared secret in the
+    # URL keeps the endpoint from being an open microphone when set.
+    media_ws_secret: str = os.getenv("MEDIA_WS_SECRET", "")
     # Signature validation on the Voice webhook and the Relay WebSocket.
     validate_signature: bool = _env_bool("VALIDATE_TWILIO_SIGNATURE", True)
 
@@ -46,10 +58,23 @@ class Settings:
     # Reply length budget keeps turns short, which keeps the call feeling live.
     max_reply_words: int = int(os.getenv("MAX_REPLY_WORDS", "60"))
 
+    # --- speech (Media Streams path) -------------------------------------
+    # stub | openai.  OpenAI does both directions: transcription + voice.
+    speech_provider: str = os.getenv("SPEECH_PROVIDER", "stub").strip().lower()
+    stt_model: str = os.getenv("STT_MODEL", "gpt-4o-mini-transcribe")
+    tts_model: str = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")
+    tts_voice: str = os.getenv("TTS_VOICE", "sage")
+    openai_tts_speed: float = float(os.getenv("OPENAI_TTS_SPEED", "1.0"))
+    # Endpointing: how loud, how long, how patient.
+    media_energy_threshold: int = int(os.getenv("MEDIA_ENERGY_THRESHOLD", "700"))
+    media_silence_ms: int = int(os.getenv("MEDIA_SILENCE_MS", "700"))
+    media_min_speech_ms: int = int(os.getenv("MEDIA_MIN_SPEECH_MS", "200"))
+    media_max_utterance_ms: int = int(os.getenv("MEDIA_MAX_UTTERANCE_MS", "15000"))
+
     # --- data -----------------------------------------------------------
     database_path: Path = Path(os.getenv("DATABASE_PATH", "data/hotline.sqlite3"))
     persona_path: Path = Path(
-        os.getenv("PERSONA_PATH", "personas/miso.json")
+        os.getenv("PERSONA_PATH", "personas/dajung.json")
     )
 
     # --- background worker ---------------------------------------------
@@ -71,6 +96,19 @@ class Settings:
         return bool(
             self.twilio_account_sid and self.twilio_auth_token and self.twilio_from_number
         )
+
+    def webrtc_ready(self) -> bool:
+        """Can we mint a browser access token and hand the call to a TwiML App?"""
+        signing = bool(
+            (self.twilio_api_key_sid and self.twilio_api_key_secret)
+            or (self.twilio_account_sid and self.twilio_auth_token)
+        )
+        return bool(self.twilio_account_sid and self.twilio_twiml_app_sid and signing)
+
+    def speech_ready(self) -> bool:
+        if self.speech_provider == "stub":
+            return True
+        return bool(self.openai_api_key if self.speech_provider == "openai" else False)
 
 
 settings = Settings()

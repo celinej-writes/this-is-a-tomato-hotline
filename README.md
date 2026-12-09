@@ -1,50 +1,59 @@
 # Character Hotline
 
-**A phone number a novel's character actually answers.**
+**A number a novel's character actually answers.**
 
-Twilio Voice AI Hackathon 2027 — Track 2 (The Voice-First NPC).
+Twilio Voice AI Hackathon — Track 2 (The Voice-First NPC).
 
-Readers dial a real phone number and talk to a character from a published novel.
-The character speaks only from where the reader is in the book, remembers the
-caller across calls, and can call them back. Built on **Twilio Conversation
-Relay** (speech in, speech out, turn-taking, barge-in) with a FastAPI backend
-and a pluggable LLM (Gemini by default, OpenAI-compatible optional).
+A reader opens a page (or dials a number) and talks, by voice, to **Da-jung** —
+the protagonist of *This Is a Tomato* by Celine J. She knows how far the reader
+has got, in **either direction**, because the novel is a palindrome: read it
+forward and Da-jung walks forward while her sister Hannah walks backward; read
+it backward and it is the other way round. She remembers the caller between
+calls, and she never says what the reader has not read.
+
+The demo path is **Twilio Client (Voice JS SDK) over WebRTC → TwiML App →
+`<Connect><Stream>` (Media Streams)**. That path works on a **trial account with
+no card and no identity verification**. Conversation Relay remains as the
+upgrade path behind one setting.
 
 ```
-caller ──PSTN──▶ Twilio number ──POST /voice──▶ TwiML <Connect><ConversationRelay>
-                                                        │  wss://…/ws
-                                                        ▼
-                                    RelaySession ──▶ LLM (tools) ──▶ SQLite
-                                                        │
-                                        text tokens ◀───┘  (spoken by Twilio)
+browser (Voice JS SDK)                         phone (optional)
+      │  access token from /token                    │
+      ▼                                             ▼
+ Twilio Programmable Voice  ◀── TwiML App / number ──► POST /voice
+      │  wss media (8 kHz mu-law, both ways)          │
+      ▼                                             ▼
+ WS /media ── MediaStreamSession ── ConversationEngine ── LLM + tools ── SQLite
+      ▲            │  VAD → STT        │  spoiler guard (two clocks)
+      └────────────┘  TTS → mu-law     └─ callbacks, SMS, memory
 ```
 
 ## Why it is not a chatbot on a phone line
 
 | | Ordinary phone bot | Character Hotline |
 |---|---|---|
-| Knows the story | no | **reader progress** decides what the character may say |
-| Spoilers | leaks them | deterministic **spoiler guard** rewrites any premature reveal |
-| Memory | per call | **per caller, across calls** (`remember` tool → SQLite) |
-| Direction | inbound only | character **calls the reader back** (`promise_callback` → Twilio REST) |
+| Knows the story | no | **reading direction + chapter** decide what the character may say |
+| Spoilers | leaks them | deterministic **spoiler guard** on two clocks (reader's place, character's moment) |
+| Memory | per call | **per caller, across calls** (`remember` → SQLite) |
+| Direction | inbound only | the character **calls the reader back** (`promise_callback` → Twilio REST) |
 | Who it serves | generic support | **authors** get a reader channel; readers get the story after the story |
 
 ## Run it in two minutes (no Twilio, no API key)
 
 ```bash
 pip install -r requirements.txt
-python -m scripts.simulate --phone +821012345678
-# or a scripted pass:
-python -m scripts.simulate --script "hi|I'm at chapter 5|how does it end|remember me: I teach English|call me back in 2 minutes"
+python -m scripts.simulate --chapter 5
+python -m scripts.simulate --direction backward --chapter 12
+python -m scripts.simulate --script "hello|I'm at chapter 5|how does it end|call me back in 2 minutes"
 ```
 
-The simulator feeds the same Conversation Relay messages the carrier would, and
-the default `StubLLM` follows the same tool protocol, so memory, progress and the
-spoiler guard all behave exactly as on a live call.
+The simulator feeds the same Relay messages the transport would, and the default
+`StubLLM` follows the same tool protocol, so reading direction, memory, progress
+and the spoiler guard all behave exactly as on a live call.
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -q          # 9 protocol / tool / guard / signature tests
+pytest -q          # 54 tests: reading model, guard, tools, pitch, Media Streams, token
 ```
 
 ## Run the real service
@@ -52,81 +61,126 @@ pytest -q          # 9 protocol / tool / guard / signature tests
 ```bash
 cp .env.example .env          # fill in what you have
 uvicorn app.main:app --port 8000
+open http://localhost:8000/webcall
 curl localhost:8000/healthz
 ```
 
 Expose it with `ngrok http 8000` for development, or deploy with `render.yaml`.
 
-### Twilio console steps (once per deployment)
+### Twilio console steps (WebRTC, no card)
 
-1. **Communications → Voice → Settings → Privacy & Security**: accept the
-   predictive/generative AI/ML addendum (required before Conversation Relay works).
-2. **Numbers & senders**: buy a voice number.
-3. On the number: *Voice configuration* → **Webhook**, `https://<host>/voice`, `POST`.
-4. Set `PUBLIC_HOST`, `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_FROM_NUMBER`.
-5. Call the number. The character answers.
+1. **Account → API keys & tokens → Create API key** (Standard). Copy the SID and
+   the secret once → `TWILIO_API_KEY_SID`, `TWILIO_API_KEY_SECRET`.
+2. **Voice → TwiML → TwiML Apps → Create**: Voice URL
+   `https://<host>/voice/webrtc`, method `POST` → `TWILIO_TWIML_APP_SID`.
+3. Set `PUBLIC_HOST`, `TWILIO_ACCOUNT_SID`, and the three values above.
+4. Open `https://<host>/webcall`, choose a reading direction and chapter, press
+   **Call**. The page fetches `/token`, registers `Twilio.Device`, and connects.
+
+For a real conversation set `SPEECH_PROVIDER=openai` and `OPENAI_API_KEY` (and
+`LLM_PROVIDER=gemini|openai` with the matching key). With the stub providers the
+whole call path still runs — audio is silence and transcripts come from the
+stub — which is what the tests and the offline simulator use.
+
+> **Trial accounts:** Conversation Relay is not included in a trial allowance, so
+> `VOICE_MODE=relay` needs an upgraded account. A trial also expires 30 days
+> after signup — see `PLAN.md` §9 for what that means for the judging window.
 
 ## Environment
 
 | Variable | What it does |
 |---|---|
-| `PUBLIC_HOST` | host Twilio reaches, no scheme (`abc.onrender.com`); used to build `wss://…/ws` |
+| `PUBLIC_HOST` | host Twilio reaches, no scheme (`abc.onrender.com`) |
 | `PUBLIC_SCHEME` | `https` (default) or `http` for local |
-| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` | REST calls (callback, SMS) + request signature validation |
-| `TWILIO_FROM_NUMBER` | the number the character calls/texts from |
+| `TWILIO_ACCOUNT_SID` / `TWILIO_AUTH_TOKEN` | REST calls (callbacks, SMS) + webhook signature validation |
+| `TWILIO_FROM_NUMBER` | number the character calls/texts from (PSTN only) |
+| `TWILIO_API_KEY_SID` / `TWILIO_API_KEY_SECRET` | signs browser access tokens |
+| `TWILIO_TWIML_APP_SID` | TwiML App whose Voice URL is `/voice/webrtc` |
+| `TOKEN_TTL_SECONDS` | access-token lifetime (default 3600) |
+| `VOICE_MODE` | `media` (default, trial-safe) or `relay` (Conversation Relay) |
+| `MEDIA_WS_SECRET` | optional shared secret appended to the `/media` WebSocket URL |
+| `SPEECH_PROVIDER` | `stub` (default) or `openai` (STT + TTS) |
+| `STT_MODEL` / `TTS_MODEL` / `TTS_VOICE` | OpenAI audio models and voice |
+| `MEDIA_ENERGY_THRESHOLD` / `MEDIA_SILENCE_MS` / `MEDIA_MIN_SPEECH_MS` | endpointing |
 | `LLM_PROVIDER` | `stub` (default) / `gemini` / `openai` |
 | `LLM_MODEL` | e.g. `gemini-2.5-flash`, `gpt-4o-mini` |
-| `GEMINI_API_KEY` / `OPENAI_API_KEY` | provider key (never commit) |
-| `PERSONA_PATH` | character bible JSON (default `personas/miso.json`) |
-| `VALIDATE_TWILIO_SIGNATURE` | `1` (default) — checks `X-Twilio-Signature` on webhook and WebSocket |
+| `GEMINI_API_KEY` / `OPENAI_API_KEY` | provider keys (never commit) |
+| `PERSONA_PATH` | character bible (default `personas/dajung.json`) |
+| `VALIDATE_TWILIO_SIGNATURE` | `1` (default) — checks `X-Twilio-Signature` on webhooks |
 | `DATABASE_PATH` | SQLite file (default `data/hotline.sqlite3`) |
 
 ## The character is a file
 
-`personas/miso.json` holds everything that makes the character: bio, world
-facts, speaking rules, greeting, per-chapter spoiler rules with in-character
-deflections. Swap the JSON and the same engine answers as another character,
-which is the product story for authors: **write the character once, give it a
-number**.
+`personas/dajung.json` holds everything that makes the character: bio, world
+facts, speaking rules, the 40-chapter map of the book, and a fact list gated for
+both the reader and the character. `personas/miso.json` is a second, smaller
+example (one JSON, another novel's character, no chapter map) — the author
+story is: **write the character once, give it a number**.
 
 ```json
 {
-  "spoilers": [
-    { "id": "ending", "phrases": ["how does it end"],
-      "reveal_after_chapter": 24, "deflection": "The ending? I haven't lived that yet." }
-  ]
+  "id": "mother-death",
+  "label": "what happened to your mother in July",
+  "learned_in": [19],            // her own scene where she learns it
+  "revealed_in": [18, 19, 21, 22, 39],  // chapters that reveal it to the reader
+  "phrases": ["she died", "the funeral", "the urn", "장례"],
+  "deflection": "My mother? ... No. I'm not doing that on the phone."
 }
 ```
+
+A fact is blocked unless **a revealing chapter has been read** *and* **she has
+lived it at the scene the reader is in**. That second clock is what keeps a
+backward reader from hearing July 15 on July 6.
+
+## Reading directions
+
+| Direction | Reader's progress | Chapters read | Her moment |
+|---|---|---|---|
+| forward (1 → 40) | chapter 12 | 1–12 | the highest Da-jung scene ≤ 12 (ch. 11, June 16) |
+| backward (40 → 1) | chapter 12 | 12–40 | the lowest Da-jung scene ≥ 12 (ch. 13, July 6) |
+
+`app/reading.py` owns this; `ReadingPosition` is pure and the guard, prompt,
+tools and storage all use it. Facing chapters (n and 41−n) happen in the same
+week, which is why both directions stay coherent.
 
 ## Project layout
 
 ```
 app/
-  main.py      FastAPI: /voice TwiML, /ws relay, /calls/outbound, /demo
-  relay.py     Conversation Relay session (setup/prompt/interrupt/error), tool loop, speech chunks
-  persona.py   persona loading, prompt assembly, deterministic spoiler guard
-  tools.py     tool schemas + execution (get_reader_state, set_progress, remember,
-               promise_callback, send_followup_text)
+  main.py      FastAPI: /webcall, /token, /voice, /voice/webrtc, WS /ws and /media
+  media.py     Media Streams bridge: mu-law in/out, endpointing, barge-in, marks
+  speech.py    SpeechPipeline: StubSpeech / OpenAISpeech (STT + TTS)
+  audio.py     mu-law codec, RMS, resampler, WAV wrapper
+  token.py     Twilio access tokens (Voice grant) without extra dependencies
+  engine.py    ConversationEngine: LLM tool loop, memory, spoiler guard
+  relay.py     Conversation Relay transport (upgrade path)
+  reading.py   reading direction, read set, character moment
+  persona.py   persona loading, prompt assembly, deterministic guard
+  tools.py     get_reader_state / set_progress / remember / promise_callback / send_followup_text
   llm.py       Stub / Gemini / OpenAI-compatible providers
-  store.py     SQLite: readers, memories, calls, callbacks
-  config.py    environment
-personas/      character bibles
+  store.py     SQLite: readers (chapter + direction), memories, calls, callbacks
+personas/      character bibles (dajung = the demo)
 scripts/       offline simulator
-tests/         protocol, tools, spoiler guard, signature
+tests/         reading, guard, tools, protocol, media, token, HTTP
 docs/          architecture write-up (the optional submission item)
 ```
 
 ## Operational notes
 
-- **Latency**: replies are capped at ~60 words and emitted in ~90-character
-  speech chunks; the next step is true token streaming from the provider
-  (`app/llm.py` `reply()` → async generator) so the first audio lands sooner.
-- **Interruptions**: Twilio sends `interrupt` with `utteranceUntilInterrupt`;
-  the session records it so the model can be told what was actually heard.
-- **Reconnect**: TwiML sets `applicationReconnect="true"`; the session id and
-  `callSid` stay stable, so a dropped socket resumes the same conversation.
-- **Cost** (list price): Conversation Relay $0.07/min + inbound $0.0085/min +
-  $1.15/month per US local number → about $0.24 for a three-minute demo call.
+- **Latency (media path)**: energy VAD cuts the utterance ~700 ms after the
+  caller stops; STT → LLM → TTS then streams in 20 ms frames. The first audible
+  reply lands around 1.2–1.8 s with OpenAI audio; the Relay path is faster per
+  turn but needs an upgraded account.
+- **Barge-in**: while our audio is still queued, a voiced frame triggers a
+  `clear` message so the character stops mid-sentence.
+- **Marks**: every reply ends with a `mark`; the returned mark tells the session
+  playback finished.
+- **Caller identity**: a browser caller is stored as `client:<identity>`, so the
+  same browser gets its memory back on the next call. Callbacks to a browser
+  caller are marked `skipped_web` (there is no number to ring).
+- **Cost**: list price for the media path is Media Streams $0.0044/min plus
+  carrier minutes; a three-minute demo call is a few cents. Conversation Relay,
+  if enabled, is $0.07/min.
 
 ## License
 

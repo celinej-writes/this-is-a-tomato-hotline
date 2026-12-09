@@ -1,13 +1,24 @@
 """Character Hotline — FastAPI entrypoint.
 
 Endpoints
-    GET  /healthz            liveness probe
-    POST /voice              Twilio Voice webhook -> TwiML that opens Conversation Relay
+    GET  /healthz            liveness + configuration probe
+    GET  /                   redirect to /webcall
+    GET  /webcall            browser phone (Twilio Voice JS SDK over WebRTC)
+    GET  /token              short-lived Voice access token for the browser
+    POST /voice              Voice webhook for a phone number -> TwiML
+    POST /voice/webrtc       TwiML App Voice URL for browser calls -> TwiML
     POST /voice/action       Connect action callback (call ended / failed)
-    WS   /ws                 Conversation Relay realtime channel
-    POST /calls/outbound     start an outbound call (hosted trigger for judges)
-    GET  /demo               small author dashboard (reader state, recent calls)
-    GET  /demo/reader/{phone} JSON state for one reader
+    WS   /ws                 Conversation Relay channel (upgraded accounts)
+    WS   /media              Media Streams channel (default; works on trial)
+    POST /calls/outbound     start an outbound PSTN call
+    GET  /demo               small author dashboard (calls, reader positions)
+    GET  /demo/reader/{id}   JSON state for one reader
+
+Two voice transports, one engine:
+  * media (default) — browser/phone audio is mu-law over Media Streams and we
+    do STT/TTS ourselves. This is the path that runs on a trial account.
+  * relay — Twilio Conversation Relay does STT/turn-taking/TTS. Needs an
+    upgraded account; kept as the low-latency upgrade path.
 
 Run locally:
     uvicorn app.main:app --reload --port 8000
@@ -25,24 +36,31 @@ from typing import Any
 from xml.sax.saxutils import escape, quoteattr
 
 import httpx
-from fastapi import BackgroundTasks, FastAPI, Form, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 
 from .config import settings
+from .engine import ConversationEngine
 from .llm import build_llm
-from .persona import load_persona
-from .relay import RelaySession, normalize_phone
+from .media import MediaStreamSession, parse_client_params
+from .persona import Persona, load_persona
+from .reading import normalize_direction
+from .relay import RelaySession
+from .speech import build_speech
 from .store import Store
+from .token import create_access_token, new_identity
 from .tools import TOOL_SCHEMAS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("hotline")
 
-PERSONA = load_persona(settings.persona_path)
+PERSONA: Persona = load_persona(settings.persona_path)
 STORE = Store(settings.database_path)
 LLM = build_llm(settings, TOOL_SCHEMAS)
+SPEECH = build_speech(settings)
 
 TWILIO_API = "https://api.twilio.com/2010-04-01"
+SDK_URL = "https://cdn.jsdelivr.net/npm/@twilio/voice-sdk@2/dist/twilio.min.js"
 
 
 # ---------------------------------------------------------------------------
@@ -53,8 +71,8 @@ def _twilio_auth() -> tuple[str, str]:
 
 
 async def send_sms(to: str, body: str) -> bool:
-    if not settings.twilio_ready():
-        logger.info("SMS skipped (Twilio not configured): to=%s", to)
+    if not settings.twilio_ready() or to.startswith("client:"):
+        logger.info("SMS skipped (not a phone number): to=%s", to)
         return False
     url = f"{TWILIO_API}/Accounts/{settings.twilio_account_sid}/Messages.json"
     data = {"To": to, "From": settings.twilio_from_number, "Body": body}
@@ -67,9 +85,11 @@ async def send_sms(to: str, body: str) -> bool:
 
 
 async def place_call(to: str, character: str | None = None) -> dict[str, Any]:
-    """Place a real outbound call that connects to the same Relay flow."""
+    """Place a real outbound call that connects to the same engine."""
     if not settings.twilio_ready():
         return {"ok": False, "error": "twilio not configured"}
+    if to.startswith("client:"):
+        return {"ok": False, "error": "browser callers cannot be dialled back"}
     url = f"{TWILIO_API}/Accounts/{settings.twilio_account_sid}/Calls.json"
     character = character or PERSONA.id
     data = {
@@ -117,6 +137,85 @@ def valid_signature(
 
 
 # ---------------------------------------------------------------------------
+# TwiML builders
+# ---------------------------------------------------------------------------
+def media_stream_url() -> str:
+    url = f"{settings.websocket_base}/media"
+    if settings.media_ws_secret:
+        url += f"?secret={settings.media_ws_secret}"
+    return url
+
+
+def media_twiml(params: dict[str, str], stream_url: str | None = None, action_url: str | None = None) -> str:
+    """<Connect><Stream> — bidirectional audio over Media Streams."""
+    stream_url = stream_url or media_stream_url()
+    action = f' action={quoteattr(action_url)}' if action_url else ""
+    children = "".join(
+        f'\n      <Parameter name={quoteattr(str(key))} value={quoteattr(str(value))}/>'
+        for key, value in params.items()
+        if value not in (None, "")
+    )
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Connect{action}>
+    <Stream url={quoteattr(stream_url)}>{children}
+    </Stream>
+  </Connect>
+</Response>"""
+
+
+def relay_twiml(
+    persona: Persona,
+    greeting: str,
+    ws_url: str | None = None,
+    action_url: str | None = None,
+    params: dict[str, str] | None = None,
+) -> str:
+    """<Connect><ConversationRelay> — Twilio does STT/turns/TTS."""
+    ws_url = ws_url or f"{settings.websocket_base}/ws"
+    action = f' action={quoteattr(action_url)}' if action_url else ""
+    children = "".join(
+        f'\n      <Parameter name={quoteattr(str(key))} value={quoteattr(str(value))}/>'
+        for key, value in (params or {"character": persona.id}).items()
+    )
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Connect{action}>
+    <ConversationRelay url={quoteattr(ws_url)}
+        welcomeGreeting={quoteattr(greeting)}
+        voice={quoteattr(persona.voice)}
+        ttsLanguage={quoteattr(persona.tts_language)}
+        transcriptionLanguage={quoteattr(persona.transcription_language)}
+        interruptible="true"
+        dtmfDetection="true"
+        speechTimeout="auto"
+        applicationReconnect="true">{children}
+    </ConversationRelay>
+  </Connect>
+</Response>"""
+
+
+def build_twiml(form: dict[str, str], caller: str) -> str:
+    """Pick the transport and assemble the TwiML for one inbound call."""
+    reader = STORE.get_or_create_reader(caller)
+    greeting = PERSONA.greeting_for(reader)
+    action_url = f"{settings.http_base}/voice/action"
+
+    params: dict[str, str] = {"character": form.get("character") or PERSONA.id}
+    params["caller"] = caller
+    direction = form.get("direction")
+    chapter = form.get("chapter") or form.get("Chapter")
+    if direction:
+        params["direction"] = normalize_direction(direction)
+    if chapter and str(chapter).isdigit():
+        params["chapter"] = str(int(chapter))
+
+    if settings.voice_mode == "relay":
+        return relay_twiml(PERSONA, greeting, action_url=action_url, params=params)
+    return media_twiml(params, action_url=action_url)
+
+
+# ---------------------------------------------------------------------------
 # Background callback worker
 # ---------------------------------------------------------------------------
 async def callback_worker() -> None:
@@ -124,6 +223,12 @@ async def callback_worker() -> None:
     while True:
         try:
             for item in STORE.due_callbacks():
+                if item["phone"].startswith("client:"):
+                    # A browser demo caller has no number to ring; the promise
+                    # stays visible in the dashboard instead of failing.
+                    STORE.mark_callback(item["id"], "skipped_web")
+                    logger.info("callback %s skipped (web caller)", item["id"])
+                    continue
                 result = await place_call(item["phone"])
                 STORE.mark_callback(item["id"], "sent" if result.get("ok") else "failed")
                 logger.info("callback %s -> %s (%s)", item["id"], item["phone"], result)
@@ -135,8 +240,15 @@ async def callback_worker() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     task = asyncio.create_task(callback_worker())
-    logger.info("Character Hotline up. persona=%s llm=%s host=%s",
-                PERSONA.id, settings.llm_provider, settings.public_host)
+    logger.info(
+        "Character Hotline up. persona=%s mode=%s llm=%s speech=%s webrtc=%s host=%s",
+        PERSONA.id,
+        settings.voice_mode,
+        settings.llm_provider,
+        getattr(SPEECH, "name", "?"),
+        settings.webrtc_ready(),
+        settings.public_host,
+    )
     try:
         yield
     finally:
@@ -147,39 +259,37 @@ app = FastAPI(title="Character Hotline", lifespan=lifespan)
 
 
 # ---------------------------------------------------------------------------
-# Voice webhook -> TwiML
+# Voice webhooks
 # ---------------------------------------------------------------------------
 @app.post("/voice")
-async def voice(request: Request, character: str | None = None) -> Response:
+async def voice(request: Request) -> Response:
     form = dict(await request.form())
     signature = request.headers.get("X-Twilio-Signature")
     if not valid_signature(str(request.url), form, signature):
         return PlainTextResponse("invalid signature", status_code=403)
 
     caller = normalize_phone(form.get("From"))
-    reader = STORE.get_or_create_reader(caller)
-    greeting = PERSONA.greeting
-    if not reader.is_new:
-        greeting = f"{greeting} You called before, didn't you. I remember."
+    twiml = build_twiml({k: str(v) for k, v in form.items()}, caller)
+    logger.info("voice webhook from %s mode=%s", caller, settings.voice_mode)
+    return Response(content=twiml, media_type="application/xml")
 
-    ws_url = f"{settings.websocket_base}/ws"
-    twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
-<Response>
-  <Connect action="{escape(settings.http_base)}/voice/action">
-    <ConversationRelay url={quoteattr(ws_url)}
-        welcomeGreeting={quoteattr(greeting)}
-        voice={quoteattr(PERSONA.voice)}
-        ttsLanguage={quoteattr(PERSONA.tts_language)}
-        transcriptionLanguage={quoteattr(PERSONA.transcription_language)}
-        interruptible="true"
-        dtmfDetection="true"
-        speechTimeout="auto"
-        applicationReconnect="true">
-      <Parameter name="character" value={quoteattr(character or PERSONA.id)}/>
-      <Parameter name="caller" value={quoteattr(caller)}/>
-    </ConversationRelay>
-  </Connect>
-</Response>"""
+
+@app.post("/voice/webrtc")
+async def voice_webrtc(request: Request) -> Response:
+    """TwiML App Voice URL for calls started from the browser (Voice JS SDK)."""
+    form = dict(await request.form())
+    signature = request.headers.get("X-Twilio-Signature")
+    if not valid_signature(str(request.url), form, signature):
+        return PlainTextResponse("invalid signature", status_code=403)
+
+    caller = normalize_phone(form.get("From"))
+    twiml = build_twiml({k: str(v) for k, v in form.items()}, caller)
+    logger.info(
+        "webrtc call from %s direction=%s chapter=%s",
+        caller,
+        form.get("direction"),
+        form.get("chapter"),
+    )
     return Response(content=twiml, media_type="application/xml")
 
 
@@ -191,7 +301,50 @@ async def voice_action(request: Request) -> Response:
 
 
 # ---------------------------------------------------------------------------
-# Realtime channel
+# Access token for the browser
+# ---------------------------------------------------------------------------
+def token_payload(identity: str, ttl: int | None = None) -> dict[str, Any]:
+    secret = settings.twilio_api_key_secret or settings.twilio_auth_token
+    token = create_access_token(
+        account_sid=settings.twilio_account_sid,
+        identity=identity,
+        app_sid=settings.twilio_twiml_app_sid,
+        api_key_sid=settings.twilio_api_key_sid,
+        secret=secret,
+        ttl=ttl or settings.token_ttl_seconds,
+    )
+    return token.to_dict()
+
+
+@app.get("/token")
+@app.post("/token")
+async def token(request: Request) -> JSONResponse:
+    raw = request.query_params.get("identity") or ""
+    if request.method == "POST":
+        try:
+            body = await request.json()
+            raw = body.get("identity") or raw
+        except Exception:
+            form = await request.form()
+            raw = form.get("identity") or raw
+    identity = "".join(ch for ch in raw if ch.isalnum() or ch in "-_")[:32] or new_identity()
+
+    if not settings.webrtc_ready():
+        return JSONResponse(
+            {
+                "ok": False,
+                "error": "webrtc_not_configured",
+                "identity": identity,
+                "need": ["TWILIO_ACCOUNT_SID", "TWILIO_TWIML_APP_SID", "TWILIO_API_KEY_SID/SECRET"],
+            },
+            status_code=503,
+        )
+    payload = token_payload(identity)
+    return JSONResponse({"ok": True, **payload, "voice_mode": settings.voice_mode})
+
+
+# ---------------------------------------------------------------------------
+# Realtime channels
 # ---------------------------------------------------------------------------
 @app.websocket("/ws")
 async def relay_socket(websocket: WebSocket) -> None:
@@ -202,7 +355,6 @@ async def relay_socket(websocket: WebSocket) -> None:
         return
 
     await websocket.accept()
-    phone = "unknown"
     call_sid = None
     session: RelaySession | None = None
 
@@ -213,7 +365,6 @@ async def relay_socket(websocket: WebSocket) -> None:
         while True:
             data = await websocket.receive_json()
             if session is None and data.get("type") == "setup":
-                phone = normalize_phone(data.get("from"))
                 call_sid = data.get("callSid")
                 session = RelaySession(
                     send=send,
@@ -221,11 +372,10 @@ async def relay_socket(websocket: WebSocket) -> None:
                     persona=PERSONA,
                     llm=LLM,
                     settings=settings,
-                    phone=phone,
+                    phone=normalize_phone(data.get("from")),
                     call_sid=call_sid,
                     sms_sender=send_sms,
                 )
-                # learn the caller's name from the reader if known
             if session is None:
                 continue
             await session.on_message(data)
@@ -242,6 +392,63 @@ async def relay_socket(websocket: WebSocket) -> None:
     finally:
         if session is not None:
             await session.close(summary=f"{session.turns} turns")
+
+
+@app.websocket("/media")
+async def media_socket(websocket: WebSocket) -> None:
+    """Media Streams: raw mu-law audio in, raw mu-law audio out."""
+    if settings.media_ws_secret:
+        if websocket.query_params.get("secret") != settings.media_ws_secret:
+            await websocket.close(code=1008)
+            return
+
+    await websocket.accept()
+    session: MediaStreamSession | None = None
+    phone = "unknown"
+    call_sid = None
+
+    async def send(payload: dict[str, Any]) -> None:
+        await websocket.send_json(payload)
+
+    try:
+        while True:
+            message = await websocket.receive_json()
+            event = message.get("event")
+            if session is None:
+                if event != "start":
+                    continue
+                start = message.get("start") or {}
+                params = parse_client_params(start.get("customParameters") or {})
+                call_sid = start.get("callSid")
+                phone = normalize_phone(
+                    params.get("caller") or (start.get("customParameters") or {}).get("caller")
+                )
+                engine = ConversationEngine(
+                    store=STORE,
+                    persona=PERSONA,
+                    llm=LLM,
+                    settings=settings,
+                    phone=phone,
+                    call_sid=call_sid,
+                    sms_sender=send_sms,
+                )
+                session = MediaStreamSession(
+                    send=send,
+                    engine=engine,
+                    speech=SPEECH,
+                    settings=settings,
+                    phone=phone,
+                    call_sid=call_sid,
+                    params=params,
+                )
+            await session.on_message(message)
+    except WebSocketDisconnect:
+        logger.info("media stream %s disconnected", call_sid)
+    except Exception:
+        logger.exception("media stream failed")
+    finally:
+        if session is not None:
+            await session.close()
 
 
 # ---------------------------------------------------------------------------
@@ -268,8 +475,14 @@ async def healthz() -> JSONResponse:
         {
             "ok": True,
             "persona": PERSONA.id,
+            "chapters": PERSONA.chapters_total,
+            "voice_mode": settings.voice_mode,
             "llm": settings.llm_provider,
+            "speech": getattr(SPEECH, "name", "?"),
+            "speech_ready": settings.speech_ready(),
             "twilio_configured": settings.twilio_ready(),
+            "webrtc_configured": settings.webrtc_ready(),
+            "trial_safe": not settings.voice_mode == "relay",
         }
     )
 
@@ -277,30 +490,171 @@ async def healthz() -> JSONResponse:
 # ---------------------------------------------------------------------------
 # Author-facing demo dashboard
 # ---------------------------------------------------------------------------
-@app.get("/demo/reader/{phone}")
-async def demo_reader(phone: str) -> JSONResponse:
-    return JSONResponse(STORE.dump_reader(normalize_phone(phone)))
+@app.get("/demo/reader/{ident}")
+async def demo_reader(ident: str) -> JSONResponse:
+    return JSONResponse(STORE.dump_reader(normalize_phone(ident), total=PERSONA.chapters_total))
 
 
 @app.get("/demo", response_class=HTMLResponse)
 async def demo_home() -> str:
     calls = STORE.call_log(15)
     rows = "".join(
-        f"<tr><td>{c['phone']}</td><td>{c['started_at'][:19]}</td>"
-        f"<td>{c['turns']}</td><td>{(c.get('summary') or '')}</td></tr>"
+        f"<tr><td>{escape(str(c['phone']))}</td><td>{c['started_at'][:19]}</td>"
+        f"<td>{c['turns']}</td><td>{escape(str(c.get('summary') or ''))}</td></tr>"
         for c in calls
     ) or "<tr><td colspan=4>no calls yet</td></tr>"
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Character Hotline — author view</title>
 <style>
- body{{font-family:ui-sans-serif,system-ui;margin:40px;max-width:820px}}
+ body{{font-family:ui-sans-serif,system-ui;margin:40px;max-width:900px}}
  h1{{font-size:20px}} table{{border-collapse:collapse;width:100%}}
  td,th{{border-bottom:1px solid #eee;padding:8px;text-align:left;font-size:14px}}
  code{{background:#f4f4f4;padding:2px 4px;border-radius:4px}}
 </style></head>
 <body>
- <h1>{PERSONA.display_name} — call log</h1>
- <p>Persona <code>{PERSONA.id}</code> · chapters {PERSONA.chapters_total} ·
-    model <code>{settings.llm_provider}</code> · relay <code>{settings.websocket_base}/ws</code></p>
+ <h1>{escape(PERSONA.display_name)} — call log</h1>
+ <p>Persona <code>{escape(PERSONA.id)}</code> · chapters {PERSONA.chapters_total} ·
+    transport <code>{escape(settings.voice_mode)}</code> ·
+    model <code>{escape(settings.llm_provider)}</code> ·
+    speech <code>{escape(getattr(SPEECH, 'name', '?'))}</code></p>
  <table><tr><th>caller</th><th>started (UTC)</th><th>turns</th><th>summary</th></tr>{rows}</table>
 </body></html>"""
+
+
+# ---------------------------------------------------------------------------
+# Browser phone
+# ---------------------------------------------------------------------------
+@app.get("/")
+async def root() -> RedirectResponse:
+    return RedirectResponse("/webcall")
+
+
+@app.get("/webcall", response_class=HTMLResponse)
+async def webcall() -> str:
+    chapters = "".join(f'<option value="{n}">{n}</option>' for n in range(1, PERSONA.chapters_total + 1))
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Call {escape(PERSONA.display_name)} — Character Hotline</title>
+<style>
+ :root {{ color-scheme: light dark; }}
+ body {{ font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; margin: 0;
+        background: #faf7f2; color: #1d1b18; }}
+ main {{ max-width: 640px; margin: 0 auto; padding: 32px 20px 64px; }}
+ h1 {{ font-size: 26px; margin: 0 0 4px; letter-spacing: -0.02em; }}
+ .sub {{ color: #6b645c; margin: 0 0 28px; font-size: 15px; }}
+ .card {{ background: #fff; border: 1px solid #e7e0d6; border-radius: 16px; padding: 20px;
+          box-shadow: 0 1px 2px rgba(0,0,0,.04); }}
+ label {{ display: block; font-size: 13px; color: #6b645c; margin: 0 0 6px; }}
+ select, input {{ width: 100%; padding: 10px 12px; font-size: 15px; border-radius: 10px;
+                  border: 1px solid #d9d1c5; background: #fffdf9; color: inherit; }}
+ .row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 16px; }}
+ .call {{ width: 100%; margin-top: 18px; padding: 14px; font-size: 16px; font-weight: 600;
+          border: 0; border-radius: 12px; background: #c0392b; color: #fff; cursor: pointer; }}
+ .call.end {{ background: #333; }}
+ .call:disabled {{ opacity: .5; cursor: default; }}
+ #status {{ margin-top: 16px; font-size: 14px; color: #6b645c; min-height: 20px; }}
+ #log {{ margin-top: 18px; font-size: 13px; color: #6b645c; white-space: pre-wrap; }}
+ .note {{ font-size: 12.5px; color: #8a8279; margin-top: 18px; line-height: 1.6; }}
+</style></head>
+<body><main>
+ <h1>Call {escape(PERSONA.display_name)}</h1>
+ <p class="sub">A character from “{escape(str(PERSONA.book.get('title', '')))}”. She knows how far you have read.</p>
+ <div class="card">
+   <div class="row">
+     <div>
+       <label for="direction">Reading from</label>
+       <select id="direction">
+         <option value="forward">the front (1 → {PERSONA.chapters_total})</option>
+         <option value="backward">the back ({PERSONA.chapters_total} → 1)</option>
+       </select>
+     </div>
+     <div>
+       <label for="chapter">Chapter you are at</label>
+       <select id="chapter"><option value="">not started</option>{chapters}</select>
+     </div>
+   </div>
+   <button class="call" id="call" type="button">Call</button>
+   <div id="status">Ready.</div>
+   <div id="log"></div>
+ </div>
+ <p class="note">Your microphone audio goes to Twilio and is transcribed to answer you.
+   Nothing is recorded by this page. Use headphones to avoid echo.</p>
+</main>
+<script src="{SDK_URL}"></script>
+<script>
+const statusEl = document.getElementById('status');
+const logEl = document.getElementById('log');
+const callBtn = document.getElementById('call');
+let device = null, call = null;
+
+function log(line) {{
+  logEl.textContent = (line + "\\n" + logEl.textContent).slice(0, 1200);
+  console.log(line);
+}}
+
+async function getToken(identity) {{
+  const res = await fetch('/token?identity=' + encodeURIComponent(identity));
+  const data = await res.json();
+  if (!res.ok || !data.token) {{
+    throw new Error(data.error === 'webrtc_not_configured'
+      ? 'Server is missing Twilio WebRTC settings (TWILIO_TWIML_APP_SID / API key).'
+      : (data.error || 'token failed'));
+  }}
+  return data.token;
+}}
+
+function identity() {{
+  let id = localStorage.getItem('hotline_identity');
+  if (!id) {{
+    id = 'web-' + Math.random().toString(36).slice(2, 8);
+    localStorage.setItem('hotline_identity', id);
+  }}
+  return id;
+}}
+
+async function start() {{
+  callBtn.disabled = true;
+  statusEl.textContent = 'Getting a Twilio access token…';
+  try {{
+    const token = await getToken(identity());
+    if (!device) {{
+      device = new Twilio.Device(token, {{ codecPreferences: ['opus', 'pcmu'], logLevel: 1 }});
+      device.on('registered', () => log('Twilio.Device registered'));
+      device.on('error', (err) => {{ log('Twilio error: ' + err.message); }});
+    }} else {{
+      device.updateToken(token);
+    }}
+    await device.register();
+    const params = {{
+      direction: document.getElementById('direction').value,
+      chapter: document.getElementById('chapter').value || '',
+    }};
+    statusEl.textContent = 'Calling…';
+    call = await device.connect({{ params }});
+    call.on('accept', () => {{ statusEl.textContent = 'Connected — say hello.'; callBtn.textContent = 'Hang up'; callBtn.classList.add('end'); callBtn.disabled = false; }});
+    call.on('disconnect', () => {{ statusEl.textContent = 'Call ended.'; callBtn.textContent = 'Call'; callBtn.classList.remove('end'); callBtn.disabled = false; log('call disconnected'); }});
+    call.on('error', (err) => {{ statusEl.textContent = 'Call error: ' + err.message; log('call error: ' + err.message); callBtn.disabled = false; }});
+  }} catch (err) {{
+    statusEl.textContent = err.message;
+    log(String(err));
+    callBtn.disabled = false;
+  }}
+}}
+
+callBtn.addEventListener('click', async () => {{
+  if (call) {{ call.disconnect(); call = null; return; }}
+  await start();
+}});
+</script>
+</body></html>"""
+
+
+def normalize_phone(raw: str | None) -> str:
+    """Phone numbers stay digits; browser identities keep their `client:` form."""
+    value = (raw or "").strip()
+    if value.startswith("client:"):
+        ident = "".join(ch for ch in value.split(":", 1)[1] if ch.isalnum() or ch in "-_")
+        return f"client:{ident[:32] or 'web'}"
+    digits = "".join(ch for ch in value if ch.isdigit() or ch == "+")
+    return digits or "unknown"

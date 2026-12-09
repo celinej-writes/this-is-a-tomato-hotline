@@ -6,22 +6,24 @@ WebSocket protocol directly:
   Twilio -> app : setup, prompt, interrupt, dtmf, error
   app -> Twilio : {type: "text", token, last, interruptible}, {type: "end"}
 
-The model never talks to Twilio directly; every reply is validated by the
-spoiler guard before a single token is spoken.
+Conversation Relay is the lowest-effort transport (Twilio does STT, turn
+detection and TTS), but it is not part of a trial account's allowance. The demo
+therefore defaults to the WebRTC + Media Streams path in app/media.py, which
+runs on trial; this module stays as the upgrade path and keeps the same engine.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from typing import Any, Awaitable, Callable
 
 from .config import Settings
-from .llm import LLM, LLMReply
-from .persona import Persona, apply_spoiler_guard, build_system_prompt
+from .engine import ConversationEngine
+from .llm import LLM
+from .persona import Persona
 from .store import Store
-from .tools import TOOL_SCHEMAS, SmsSender, ToolContext, run_tool
+from .tools import SmsSender
 
 logger = logging.getLogger("hotline.relay")
 
@@ -47,6 +49,8 @@ def split_for_speech(text: str, size: int = SPEECH_CHUNK) -> list[str]:
 
 
 class RelaySession:
+    """Transport adapter: Relay JSON in, Relay text tokens out."""
+
     def __init__(
         self,
         *,
@@ -60,58 +64,61 @@ class RelaySession:
         sms_sender: SmsSender | None = None,
     ) -> None:
         self._send = send
-        self._store = store
         self._persona = persona
-        self._llm = llm
-        self._settings = settings
-        self._phone = phone
-        self._call_sid = call_sid
-        self._sms_sender = sms_sender
-
-        self.history: list[dict[str, Any]] = []
-        self.turns = 0
+        self.engine = ConversationEngine(
+            store=store,
+            persona=persona,
+            llm=llm,
+            settings=settings,
+            phone=phone,
+            call_sid=call_sid,
+            sms_sender=sms_sender,
+        )
         self.closed = False
-        self.spoiler_blocks = 0
-        self._call_id: int | None = None
-        self._outbox: list[dict[str, str]] = []
         self._lock = asyncio.Lock()
 
-        self.reader = store.get_or_create_reader(phone)
-        self.memories = store.list_memories(phone)
+    # -- views kept for the dashboard, simulator and tests ---------------
+    @property
+    def history(self) -> list[dict[str, Any]]:
+        return self.engine.history
+
+    @property
+    def turns(self) -> int:
+        return self.engine.turns
+
+    @property
+    def spoiler_blocks(self) -> int:
+        return self.engine.spoiler_blocks
+
+    @property
+    def reader(self):
+        return self.engine.reader
+
+    @property
+    def phone(self) -> str:
+        return self.engine.phone
 
     # -- lifecycle -------------------------------------------------------
-    def _system_prompt(self) -> str:
-        return build_system_prompt(
-            self._persona,
-            self.reader,
-            self.memories,
-            list(self._store.pending_callbacks(self._phone)),
-        )
-
-    def _start_call(self) -> None:
-        if self._call_id is None:
-            self._call_id = self._store.start_call(self._phone, self._call_sid)
-            if not self.reader.is_new:
-                self._store.update_reader(
-                    self._phone, return_calls=self.reader.return_calls + 1
-                )
-                self.reader = self._store.get_or_create_reader(self._phone)
-
     async def close(self, summary: str | None = None) -> None:
         if self.closed:
             return
         self.closed = True
-        if self._call_id is not None:
-            self._store.end_call(self._call_id, self.turns, summary)
+        await self.engine.close(summary)
 
     # -- protocol --------------------------------------------------------
     async def on_message(self, message: dict[str, Any]) -> None:
         kind = message.get("type")
         if kind == "setup":
-            self._call_sid = message.get("callSid") or self._call_sid
-            self._phone = message.get("from") or self._phone
-            self._start_call()
-            logger.info("call %s from %s", self._call_sid, self._phone)
+            self.engine.call_sid = message.get("callSid") or self.engine.call_sid
+            if message.get("from"):
+                self.engine.phone = message["from"]
+            self.engine.begin()
+            logger.info(
+                "call %s from %s at %s",
+                self.engine.call_sid,
+                self.engine.phone,
+                self.engine.position.describe(),
+            )
             return
         if kind == "prompt":
             if not message.get("last"):
@@ -136,53 +143,10 @@ class RelaySession:
         logger.debug("unhandled relay message %s", kind)
 
     async def _handle_user_turn(self, text: str) -> None:
-        self.history.append({"role": "user", "text": text})
-        reply = await self._run_with_tools()
-        if not reply.text:
+        result = await self.engine.respond(text)
+        if not result.text:
             return
-        safe_text, blocked = apply_spoiler_guard(
-            self._persona, reply.text, self.reader.progress_chapter
-        )
-        if blocked is not None:
-            self.spoiler_blocks += 1
-            logger.info("spoiler rule %s fired", blocked.id)
-        self.history.append({"role": "assistant", "text": safe_text})
-        self.turns += 1
-        await self._speak(safe_text)
-
-    async def _run_with_tools(self) -> LLMReply:
-        system = self._system_prompt()
-        ctx = ToolContext(
-            store=self._store,
-            phone=self._phone,
-            sms_sender=self._sms_sender,
-            outbox=self._outbox,
-        )
-        reply = LLMReply()
-        for _ in range(max(1, self._settings.max_tool_rounds)):
-            reply = await self._llm.reply(system, self.history)
-            if not reply.tool_calls:
-                return reply
-            self.history.append(
-                {
-                    "role": "assistant",
-                    "text": reply.text,
-                    "tool_calls": [
-                        {"id": call.id, "name": call.name, "args": call.args}
-                        for call in reply.tool_calls
-                    ],
-                }
-            )
-            for call in reply.tool_calls:
-                result = await run_tool(call.name, call.args, ctx)
-                self.history.append(
-                    {"role": "tool", "id": call.id, "name": call.name, "result": result}
-                )
-            # keep the prompt current: the model may have just changed progress
-            self.reader = self._store.get_or_create_reader(self._phone)
-            self.memories = self._store.list_memories(self._phone)
-            system = self._system_prompt()
-        return reply
+        await self._speak(result.text)
 
     async def _speak(self, text: str) -> None:
         chunks = split_for_speech(text)
@@ -199,8 +163,3 @@ class RelaySession:
     async def say(self, text: str) -> None:
         """Speak something the model did not produce (errors, goodbyes)."""
         await self._speak(text)
-
-
-def normalize_phone(raw: str | None) -> str:
-    digits = re.sub(r"[^0-9+]", "", raw or "")
-    return digits or "unknown"

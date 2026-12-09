@@ -1,10 +1,14 @@
 """SQLite persistence for the Character Hotline.
 
 Four tables keep the whole state of the product:
-  readers    one row per caller phone number (name, reading progress, relationship)
+  readers    one row per caller (name, reading position, relationship)
   memories   things the character learned in earlier calls
   calls      one row per call, for the author-facing log
   callbacks  outbound calls the character promised to make
+
+A reader's place in the book is two values, because the novel can be read from
+either end: `progress_chapter` (1..40) and `reading_direction`
+(`forward` = 1 → 40, `backward` = 40 → 1). See app/reading.py.
 """
 
 from __future__ import annotations
@@ -17,11 +21,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from .reading import ReadingPosition, normalize_direction
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS readers (
     phone             TEXT PRIMARY KEY,
     name              TEXT,
     progress_chapter  INTEGER NOT NULL DEFAULT 0,
+    reading_direction TEXT NOT NULL DEFAULT 'forward',
     relationship      TEXT NOT NULL DEFAULT 'stranger',
     return_calls      INTEGER NOT NULL DEFAULT 0,
     first_seen        TEXT NOT NULL,
@@ -68,10 +75,18 @@ class Reader:
     return_calls: int
     first_seen: str
     last_seen: str
+    reading_direction: str = "forward"
 
     @property
     def is_new(self) -> bool:
         return self.return_calls == 0
+
+    def position(self, total: int = 40) -> ReadingPosition:
+        return ReadingPosition(
+            chapter=self.progress_chapter,
+            direction=self.reading_direction,
+            total=total,
+        )
 
 
 class Store:
@@ -89,7 +104,19 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA)
+            self._migrate()
             self._conn.commit()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a database was first created."""
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(readers)").fetchall()
+        }
+        if "reading_direction" not in columns:
+            self._conn.execute(
+                "ALTER TABLE readers ADD COLUMN reading_direction TEXT NOT NULL DEFAULT 'forward'"
+            )
 
     # -- readers ---------------------------------------------------------
     def get_or_create_reader(self, phone: str) -> Reader:
@@ -120,14 +147,25 @@ class Store:
                 return_calls=row["return_calls"],
                 first_seen=row["first_seen"],
                 last_seen=row["last_seen"],
+                reading_direction=row["reading_direction"] or "forward",
             )
 
     def update_reader(self, phone: str, **fields: Any) -> Reader:
         # A tool can be the first thing that touches a number, so make sure the
         # row exists before updating it.
         self.get_or_create_reader(phone)
-        allowed = {"name", "progress_chapter", "relationship", "return_calls"}
+        allowed = {
+            "name",
+            "progress_chapter",
+            "reading_direction",
+            "relationship",
+            "return_calls",
+        }
         updates = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        if "reading_direction" in updates:
+            updates["reading_direction"] = normalize_direction(updates["reading_direction"])
+        if "progress_chapter" in updates:
+            updates["progress_chapter"] = max(0, int(updates["progress_chapter"]))
         if updates:
             assignments = ", ".join(f"{k} = ?" for k in updates)
             values = list(updates.values()) + [utcnow().isoformat(), phone]
@@ -216,17 +254,20 @@ class Store:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def dump_reader(self, phone: str) -> dict[str, Any]:
+    def dump_reader(self, phone: str, total: int = 40) -> dict[str, Any]:
         """Author-facing view of a single reader (handy for the demo overlay)."""
         reader = self.get_or_create_reader(phone)
+        position = reader.position(total)
         return {
             "reader": {
                 "phone": reader.phone,
                 "name": reader.name,
                 "progress_chapter": reader.progress_chapter,
+                "reading_direction": reader.reading_direction,
                 "relationship": reader.relationship,
                 "return_calls": reader.return_calls,
             },
+            "reading": position.to_dict(),
             "memories": self.list_memories(reader.phone),
             "pending_callbacks": list(self.pending_callbacks(reader.phone)),
         }

@@ -5,3 +5,7 @@ data/
 .run/
 *.sqlite3
 .pytest_cache/
+
+# Internal notes that identify the Twilio account — keep local, never publish.
+docs/evidence/
+docs/twilio-console-notes.md
